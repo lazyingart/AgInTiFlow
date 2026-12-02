@@ -1114,3 +1114,19 @@ proposal parsing or read dispatch. Genuine native Promises and SDK Promise
 subclasses remain trusted host execution; hooks already invoked inside a
 trusted callback are outside this boundary. This does not qualify a new
 provider, authorize fallback, or change application-owned persistence.
+## Source-linked checklists
+
+Use `runSourceChecklist(notes, select, { signal })` from
+`@lazyingart/agintiflow/restricted-application/source-checklist` to extract
+actions from a small note. Each invocation accepts up to 2,800 UTF-8 bytes and
+64 lines. Blank lines keep their line numbers. The host callback receives
+frozen numbered sources, the `select_action_lines` tool description and an
+abort signal. It returns an object with a `lines` array containing up to 24
+unique source line numbers. An empty selection is valid.
+
+The host chooses the provider, authenticates the caller and reserves the cost
+before submitting a model request. AgInTi calls the selector once, executes
+its scoped read, and returns `proposal.items` with the original line numbers
+and trimmed source text in order. Invalid selections fail. The app can display
+or export the verified text. The model's choice of which items need action
+remains a judgment the user can review.
