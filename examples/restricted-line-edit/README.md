@@ -16,6 +16,8 @@ showPreview(edit.preview(await loadForEditor()));
 
 The literal operation accepts an explicitly confirmed replacement field, including its exact punctuation. A prompt that happens to contain quotation marks does not supply this field.
 
+The source and resulting preview each fit within 65,536 UTF-16 code units. If a replacement would exceed the limit, the editor receives an error and keeps the original draft.
+
 For a creative suggestion, use the same selection and the app's approved provider. The model receives the selected line, the user's instruction and any public acceptance criteria the editor supplies. The SDK gets an empty tool catalog.
 
 ```js

@@ -327,3 +327,18 @@ test("a fixed-length line still has to pass the editor's content review", async 
     } }), error => error.code === "PROPOSAL_REJECTED");
   assert.equal(s.count(), 1);
 });
+
+test("literal and model proposals stay within the source size accepted on the next edit", async () => {
+  const full = { ...source, text: "a\n" + "q".repeat(65534) };
+  const selection = selectLine(full, 1);
+  assert.throws(() => selection.literal(full, "🪴"), /exceeds the source limit/);
+  const s = fixedProvider({ c1: "🪴" });
+  await assert.rejects(selection.propose({ current: full, instruction: "Use a plant emoji.",
+    exactCodePoints: 1, provider: s.provider }), /exceeds the source limit/);
+  assert.equal(s.count(), 1);
+  const shorter = { ...full, text: full.text.slice(0, -1) };
+  const text = selectLine(shorter, 1).literal(shorter, "🪴").preview(shorter);
+  assert.equal(text.length, 65536);
+  const next = { ...shorter, revision: shorter.revision + 1, text };
+  assert.equal(selectLine(next, 1).literal(next, "a").preview(next), shorter.text);
+});

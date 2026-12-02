@@ -4,6 +4,7 @@ import { createRestrictedApplicationRunner } from "@lazyingart/agintiflow/restri
 import { dataFields } from "@lazyingart/agintiflow/restricted-application/contract";
 
 const hash = (text) => createHash("sha256").update(text, "utf8").digest("hex");
+const MAX_SOURCE_UNITS = 65536;
 const oneLine = (text) =>
   typeof text === "string" &&
   text.isWellFormed() &&
@@ -27,7 +28,7 @@ function checkedSource(record) {
     !Number.isSafeInteger(source.revision) ||
     source.revision < 1 ||
     typeof source.text !== "string" ||
-    source.text.length > 65536 ||
+    source.text.length > MAX_SOURCE_UNITS ||
     !source.text.isWellFormed()
   ) {
     throw new Error("Source unavailable");
@@ -62,6 +63,8 @@ export function selectLine(source, number) {
   function candidate(replacement, usage) {
     if (!oneLine(replacement) || replacement === selected)
       throw new Error("No valid single-line change");
+    if (text.length - selected.length + replacement.length > MAX_SOURCE_UNITS)
+      throw new Error("Edited document exceeds the source limit");
     return Object.freeze({
       replacement,
       expectedRevision: revision,
