@@ -81,27 +81,55 @@ export function selectLine(source, number) {
     provider,
     signal,
     reviewLine,
+    acceptanceCriteria,
+    exactCodePoints,
     allowOneRevision = false,
   }) {
     check(current);
-    if (typeof instruction !== "string" || !instruction.trim() || Array.from(instruction).length > 1024)
+    if (typeof instruction !== "string" || instruction.length > 2048 || !instruction.isWellFormed() ||
+        !instruction.trim() || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/u.test(instruction) ||
+        Array.from(instruction).length > 1024)
       throw new Error("Supply a bounded edit instruction");
     if (
       (reviewLine !== undefined && typeof reviewLine !== "function") ||
+      (acceptanceCriteria !== undefined && (!reviewLine || !oneLine(acceptanceCriteria))) ||
+      (exactCodePoints !== undefined &&
+        (!Number.isSafeInteger(exactCodePoints) || exactCodePoints < 1 || exactCodePoints > 32)) ||
       typeof allowOneRevision !== "boolean" ||
       (allowOneRevision && !reviewLine)
     )
       throw new Error("Invalid review policy");
+    // Numbered fields make every position observable. The provider may emit keys
+    // in any order. The editor assembles only a complete, locally validated set.
+    const positions = exactCodePoints === undefined ? null :
+      Array.from({ length: exactCodePoints }, (_, index) => "c" + (index + 1));
+    const outputSchema = positions ? {
+      type: "object",
+      additionalProperties: false,
+      required: positions,
+      properties: Object.fromEntries(positions.map(name => [name, { type: "string", minLength: 1, maxLength: 1 }])),
+    } : schema;
+    function replacementFrom(proposal) {
+      if (!positions) return proposal.replacement;
+      const units = positions.map(name => proposal[name]);
+      if (!units.every(unit => unit.isWellFormed())) throw new Error("Invalid character in proposal");
+      return units.join("");
+    }
     const runner = createRestrictedApplicationRunner({
       provider,
       tools: [],
-      outputSchema: schema,
+      outputSchema,
       instructions:
-        "Edit only the supplied line as the user requests. Return a JSON object with the sole field replacement containing one line. Preserve the language unless the user asks otherwise.",
+        "Edit only the supplied line as the user requests. Preserve the language unless the user asks otherwise. " +
+        (positions
+          ? `Return the replacement in reading order, one Unicode code point in each field c1 through c${exactCodePoints}. Include every position.`
+          : "Return a JSON object with the sole field replacement containing one line.") +
+        (acceptanceCriteria === undefined ? "" : " The editor checks the replacement against acceptanceCriteria. Apply those criteria to the first proposal."),
       ...(reviewLine && {
         proposalReview: {
           readOnly: true,
-          evaluate({ replacement }) {
+          evaluate(proposal) {
+            const replacement = replacementFrom(proposal);
             if (!oneLine(replacement) || replacement === selected)
               return {
                 decision: "revise",
@@ -116,14 +144,14 @@ export function selectLine(source, number) {
         maxToolCalls: 1,
         timeoutMs: 12000,
         maxConcurrency: 1,
-        maxOutputTokens: 128,
+        maxOutputTokens: positions ? Math.max(128, 32 + 12 * exactCodePoints) : 128,
       },
     });
     const result = await runner.run(
-      { input: [{ type: "text", text: JSON.stringify({ selected, instruction }) }] },
+      { input: [{ type: "text", text: JSON.stringify({ selected, instruction, acceptanceCriteria }) }] },
       signal ? { signal } : {},
     );
-    return candidate(result.proposal.replacement, result.usage);
+    return candidate(replacementFrom(result.proposal), result.usage);
   }
 
   // Use literal only with text supplied in an explicit replacement field or

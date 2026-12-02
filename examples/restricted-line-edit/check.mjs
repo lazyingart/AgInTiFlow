@@ -204,3 +204,126 @@ test("no content correction without a defined reviewer; ambiguous provider outco
   );
   assert.equal(calls, 1);
 });
+
+test("the first request carries the editor's public criteria separately from the author's words", async () => {
+  const acceptanceCriteria = "Exactly seven Han characters, including 晚风, without punctuation or spaces.";
+  let calls = 0;
+  const result = await propose({
+    current: source, instruction: ask, reviewLine: reviewMeter, acceptanceCriteria,
+    provider: { supportsImages: false, complete(request) {
+      calls++;
+      const input = JSON.parse(request.messages[1].content[0].text);
+      assert.deepEqual(input, { selected: "远处一盏灯", instruction: ask, acceptanceCriteria });
+      assert.equal(request.tools.length, 0);
+      for (const hidden of [source.id, source.owner, draft.caption, "岸边慢慢起了雾"])
+        assert.ok(!JSON.stringify(request).includes(hidden));
+      return { type: "final", value: { replacement: line } };
+    } },
+  });
+  assert.equal(result.replacement, line);
+  assert.equal(calls, 1);
+});
+
+test("stating a criterion cannot authorize an invalid preview or a second submission", async () => {
+  let calls = 0;
+  const provider = { supportsImages: false, complete() {
+    calls++;
+    return { type: "final", value: { replacement: "远处一盏灯，晚风" } };
+  } };
+  await assert.rejects(propose({ current: source, instruction: ask, reviewLine: reviewMeter,
+    acceptanceCriteria: "No punctuation.", provider }), e => e.code === "PROPOSAL_REJECTED");
+  assert.equal(calls, 1);
+});
+
+test("invalid public criteria fail before dispatch and a criterion requires a host reviewer", async () => {
+  const s = stub({ replacement: line });
+  for (const acceptanceCriteria of [null, {}, "", "  ", "bad\nrule", "\ud800", "字".repeat(257)]) {
+    await assert.rejects(propose({ current: source, instruction: ask, reviewLine: reviewMeter,
+      acceptanceCriteria, provider: s.provider }), /Invalid review policy/);
+  }
+  await assert.rejects(propose({ current: source, instruction: ask,
+    acceptanceCriteria: "Fit the label.", provider: s.provider }), /Invalid review policy/);
+  assert.equal(s.count(), 0);
+});
+
+function fixedProvider(value, inspect = () => {}) {
+  let calls = 0;
+  return {
+    provider: { supportsImages: false, complete(request) {
+      calls++;
+      inspect(request);
+      return { type: "final", value };
+    } },
+    count: () => calls,
+  };
+}
+
+test("fixed-length proposals assemble numbered Unicode code points in order before review", async () => {
+  const value = { c3: "休", c1: "🌙", c4: "息", c2: " " };
+  const expected = "🌙 休息";
+  let reviews = 0;
+  const s = fixedProvider(value, ({ outputSchema }) => {
+    assert.deepEqual(outputSchema.required, ["c1","c2","c3","c4"]);
+    assert.equal(outputSchema.additionalProperties, false);
+  });
+  const edit = await propose({
+    current: source, instruction: "Leave a little space.", provider: s.provider, exactCodePoints: 4,
+    reviewLine(text) { reviews++; assert.equal(text, expected); return { decision: "accept" }; },
+  });
+  assert.equal(reviews, 1);
+  assert.equal(s.count(), 1);
+  assert.equal(edit.replacement, expected);
+  assert.equal(edit.preview(source), source.text.slice(0, -5) + expected);
+});
+
+test("the largest supported fixed-length line includes positions 10 through 32 in numeric order", async () => {
+  const chars = Array.from("abcdefghijklmnopqrstuvwxyz012345");
+  const value = Object.fromEntries(chars.map((c, i) => ["c" + (i + 1), c]).reverse());
+  const edit = await propose({ current: source, instruction: "Make a label.", exactCodePoints: 32,
+    provider: fixedProvider(value).provider });
+  assert.equal(edit.replacement, chars.join(""));
+});
+
+for (const [name, value] of Object.entries({
+  missing: { c1: "松" }, extra: { c1: "松", c2: "风", c3: "来" }, flat: { replacement: "松风" },
+  empty: { c1: "", c2: "松" }, multi: { c1: "雨后", c2: "灯" },
+  newline: { c1: "松", c2: "\n" }, surrogateHalves: { c1: "\ud83d", c2: "\ude42" },
+})) {
+  test("invalid fixed-length output cannot yield a preview or redispatch: " + name, async () => {
+    const s = fixedProvider(value);
+    await assert.rejects(propose({ current: source, instruction: ask, exactCodePoints: 2, provider: s.provider }));
+    assert.equal(s.count(), 1);
+  });
+}
+
+test("invalid lengths reject before dispatch", async () => {
+  const s = fixedProvider({ c1: "灯" });
+  for (const exactCodePoints of [0,-1,33,"7",1.5,null,NaN]) {
+    await assert.rejects(propose({ current: source, instruction: ask, exactCodePoints, provider: s.provider }),
+      /Invalid review policy/);
+  }
+  assert.equal(s.count(), 0);
+});
+
+test("malformed instructions fail before dispatch; multiline directions and astral text are supported", async () => {
+  const s = fixedProvider({ replacement: line });
+  for (const instruction of ["x\ud800","a\0b","x\u009b","🌱".repeat(1025)]) {
+    await assert.rejects(propose({ current: source, instruction, provider: s.provider }), /bounded edit instruction/);
+  }
+  assert.equal(s.count(), 0);
+  for (const instruction of ["Line one\r\n\tLine two","🌱".repeat(1024)]) {
+    const edit = await propose({ current: source, instruction, provider: s.provider });
+    assert.equal(edit.replacement, line);
+  }
+  assert.equal(s.count(), 2);
+});
+
+test("a fixed-length line still has to pass the editor's content review", async () => {
+  const s = fixedProvider({ c1: "春", c2: "雨" });
+  await assert.rejects(propose({ current: source, instruction: ask, exactCodePoints: 2, provider: s.provider,
+    acceptanceCriteria: "Include 晚风.", reviewLine: text => {
+      assert.equal(text, "春雨");
+      return { decision: "revise", feedback: "Include 晚风." };
+    } }), error => error.code === "PROPOSAL_REJECTED");
+  assert.equal(s.count(), 1);
+});
