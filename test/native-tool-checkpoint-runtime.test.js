@@ -311,7 +311,11 @@ for (const mode of [
     ? 'import test from "node:test";\nimport assert from "node:assert/strict";\ntest("measurement check", () => {\n' + body + 'assert.equal(7, 7);\n});\n'
     : body + (checkerFailed ? 'console.error("checker returned nonzero");\nprocess.exitCode = 7;\n' : ''));
   await fs.writeFile(path.join(workspace, "check.mjs"), source);
-  if (realTest) await fs.writeFile(path.join(workspace, "package.json"), JSON.stringify({ name: "checkpoint-fixture", version: "0.0.0", private: true, scripts: { test: "node --test check.mjs" } }));
+  if (realTest) {
+    await fs.writeFile(path.join(workspace, "package.json"), JSON.stringify({ name: "checkpoint-fixture", version: "0.0.0", private: true, scripts: { test: "node --test check.mjs" } }));
+    // Checkpoint replay compares stderr byte for byte. Keep npm's periodic upgrade notice out of this fixture.
+    await fs.writeFile(path.join(workspace, ".npmrc"), "update-notifier=false\n");
+  }
   let phase = "start", requests = 0, observedStdout;
   const errors = [], children = new Set();
   const server = http.createServer(async (req, res) => {
