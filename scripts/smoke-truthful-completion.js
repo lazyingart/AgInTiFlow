@@ -198,6 +198,24 @@ assert.equal(
   "an honest silent-source response was rejected"
 );
 
+for (const [goal, fileWrite] of [
+  ['Return ONLY JSON {"source":"https://...","publicationDate":"..."}. Copy the observed URL and catalog date (year, YYYY-MM, or YYYY-MM-DD).', false],
+  ['Return a JSON object. Copy the original title and number.', false],
+  ['Copy the source link into your reply.', false],
+  ['Return JSON. Copy the source URL into references.md.', true],
+  ['Return JSON. In references.md, copy the source URL.', true],
+  ['Return JSON. Within the source file please copy the title.', true],
+  ['Return JSON. Copy the source link (to the workspace).', true],
+  ['Return JSON. Copy the source file to the workspace.', true],
+  ['Return JSON. Copy date.csv to backup.csv.', true],
+  ['Return JSON. Copy the observed URL. Also write the source to references.md.', true],
+]) {
+  const contract = deriveScsTaskContract({ goal, taskProfile: "chatops" });
+  assert.equal(contract.requiresWorkspaceMutation, fileWrite, goal);
+  assert.equal(contract.requiresFileMutation, fileWrite, goal);
+  assert.equal(contract.requiredEvidence.some(row => row.category === "file"), fileWrite, goal);
+}
+
 const readOnlyContractAuditGoal = `
 Audit the current source-intake contract and cover an ordinary video, a hypothetical
 same-chat publish request, a Finder card, and a document attachment. Do not send any

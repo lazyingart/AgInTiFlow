@@ -4012,6 +4012,12 @@ function mandatoryInputReadPaths(goal, candidates) {
   });
 }
 
+const REPLY_FIELD = String.raw`(?:(?:the|its|their|these|original|observed|exact|source|catalog|publication|returned|reported)\s+){0,4}(?:urls?|links?|dates?|titles?|values?|numbers?|identifiers?|quotes?)\b`;
+const COPY_REPLY_FIELDS = new RegExp(
+  String.raw`\bcopy\s+${REPLY_FIELD}(?:(?:\s+and\s+|,\s*(?:and\s+)?)${REPLY_FIELD}){0,8}` +
+  String.raw`(?:\s*\((?<note>[\w ,:-]{1,80})\))?(?<destination>\s+(?:in|into|to)\s+(?:your|the|this)\s+(?:reply|answer|response|chat))?(?=\s*(?:[.!?](?:\s|$)|;|$))`, "giu"
+);
+
 function inlineTextDeliveryEvidenceGoal(goal = "") {
   const source = String(goal || ""), syntax = outputIntentSyntax(source);
   let unquoted = source;
@@ -4021,7 +4027,18 @@ function inlineTextDeliveryEvidenceGoal(goal = "") {
   const globalInline = directive.test(unquoted);
   const preamble = /^(?:(?:please|kindly|now|just|only)\s+|(?:can|could|would|will)\s+you\s+|(?:i|we)\s+(?:want|need|would\s+like)\s+(?:you\s+)?to\s+|(?:请|請|帮我|幫我|麻烦|麻煩|直接)\s*|(?:在(?:这个|這個)?聊天(?:里|裏|中)|在这里|在這裡|このチャットに|このチャットで|ここに|ここで))/iu;
   const textCreation = /\b(?:draft|compose|generate|create|prepare|produce|write|rewrite|revise)\s+(?:(?:a|an|the|one|my|our|your|new|short|brief|quick|concise|friendly|polite|warm|rough|revised|final|simple|plain|text-only|thank-you|two-sentence|three-sentence)\s+){0,8}(?:reply|answer|response|message|letter|e-?mail|poem|paragraph|text|summary|outline|checklist|memo|note|plan|story|draft)\b(?!\.[a-z0-9]{1,8}\b|[/\\])|(?:起草|撰写|撰寫|生成|准备|準備)(?:(?:一段|一封|一份|一个|一個|简短|簡短|简洁|簡潔|友好|礼貌|禮貌)\s*){0,6}(?:回复|回覆|回答|消息|短文|摘要|清单|清單|信件)|(?:短い|簡潔な)?(?:返信|回答|文章|要約|箇条書き)を(?:生成|作成|書いて)/giu;
-  return source.replace(textCreation, (match, index) => {
+  const structuredReply = /\b(?:return|(?:reply|respond|answer)\s+with)\s+(?:(?:only|just|a|an|valid|single)\s+){0,3}json\b(?:\s+(?:object|array))?\s*(?=[{[.!?;]|$)/iu.test(unquoted);
+  // Copying a field into an inline answer describes delivery of a value.
+  // Preserve the positions used below and leave every separate file action intact.
+  const delivery = source.replace(COPY_REPLY_FIELDS, (match, note, target, index) => {
+    const start = (syntax.boundaries.findLast(boundary => boundary < index) ?? -1) + 1;
+    const lead = source.slice(start, index).trim();
+    if (!/^(?:(?:please|then|also)\s*)*$/iu.test(lead) ||
+        (!structuredReply && !target) || syntax.quotes.some(q => q.start < index && index < q.end) ||
+        (note && /\b(?:to|in|into|onto|under|file|clipboard|workspace|save|write)\b/iu.test(note))) return match;
+    return "show" + match.slice(4);
+  });
+  return delivery.replace(textCreation, (match, index) => {
     if (syntax.quotes.some(quote => quote.start < index && index < quote.end)) return match;
     let start = 0, end = source.length;
     for (const boundary of syntax.boundaries) { if (boundary < index) start = boundary + 1; else { end = boundary; break; } }
