@@ -106,6 +106,7 @@ try {
     "test/restricted-native-history.test.js", "test/restricted-proposal-review.test.js", "test/restricted-source-revocation.test.js",
     "test/restricted-deepseek-http.test.js",
     "test/restricted-flash-alias.test.js",
+    "test/restricted-memo-service.test.mjs",
     "test/restricted-callback-result.test.js",
     "test/restricted-json-byte-budget.test.js",
     "test/empty-file-intent.test.js",
@@ -135,9 +136,9 @@ try {
   // the required cohort is actually present before spawning its test runner.
   for (const name of consumerFiles) assert.ok((await fs.lstat(path.join(installed, name))).isFile(), `Required packaged test is absent: ${name}`);
   const log = run(process.execPath, ["--experimental-test-module-mocks", "--test", `--test-concurrency=${testConcurrency}`, ...consumerFiles], installed, consumerTimeoutMs);
-  // Including hosted-tool disclosure. Keep the verifier's fixture in sync.
-  assert.match(log, /# tests 3897\n/); assert.match(log, /# fail 0\n/);
-  assert.match(log, /# pass 3897\n/); assert.match(log, /# cancelled 0\n/); assert.match(log, /# skipped 0\n/);
+  // Including the twelve memo proposal cases. Keep the verifier's fixture in sync.
+  assert.match(log, /# tests 3909\n/); assert.match(log, /# fail 0\n/);
+  assert.match(log, /# pass 3909\n/); assert.match(log, /# cancelled 0\n/); assert.match(log, /# skipped 0\n/);
   const consumerTests = Number(log.match(/^# tests (\d+)$/m)[1]);
   const passedTests = Number(log.match(/^# pass (\d+)$/m)[1]);
   receipt = { version: manifest.version, files: packed.files.length, onlineDependencyResolution: true,

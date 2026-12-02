@@ -1130,3 +1130,7 @@ its scoped read, and returns `proposal.items` with the original line numbers
 and trimmed source text in order. Invalid selections fail. The app can display
 or export the verified text. The model's choice of which items need action
 remains a judgment the user can review.
+
+For an existing checklist stored under an authenticated account, use the
+revision-bound memo proposal adapter. It preserves the selected memo and
+returns a proposed append for the app to review. [Memo proposal API](restricted-memo-proposals.md)
