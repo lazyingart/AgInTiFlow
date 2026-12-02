@@ -95,7 +95,7 @@ import {
 } from "./engineering-guidance.js";
 import { refreshCodebaseMap } from "./codebase-map.js";
 import { firstJsonObject, readImage, researchWrapper, webResearch } from "./perception-tools.js";
-import { readWebPage, searchWeb } from "./web-search.js";
+import { catalogCardMatchesWork, currentCrossrefWork, readWebPage, requestedCrossrefLookup, searchWeb } from "./web-search.js";
 import { deepResearch, researchCoverageCaveat, RESEARCH_VERSION, RESEARCH_SCOPE_REVIEW_POLICY, RESEARCH_SCOPE_REVIEW_LIMITS } from "./deep-research.js";
 import {
   assessBoundedTranscriptResponse,
@@ -27669,6 +27669,27 @@ async function completionEvidenceDecision(args) {
 }
 
 async function completionEvidenceDecisionInner({ config, state, store, observers, step, mode, candidateResult = "" }) {
+  const contract = state.meta?.goalContract;
+  const request = contract?.currentRequest ?? config.goal;
+  const doi = !isResponseOnlyEvidenceScope(request) && requestedCrossrefLookup(scopedChatopsEvidenceGoal(request, config.taskProfile));
+  const work = doi && currentCrossrefWork(await store.loadEvents(), doi);
+  if (doi && (!work || !catalogCardMatchesWork(candidateResult, work))) {
+    const revision = contract?.revision ?? 0;
+    const detail = { step, mode, goalRevision: revision, provider: "crossref", issue: work ? "citation-mismatch" : "record-missing" };
+    await store.appendEvent("completion.catalog_lookup_unverified", detail);
+    observers.event("completion.catalog_lookup_unverified", detail);
+    if (config.allowWebSearch && state.meta.catalogLookupRepairRevision !== revision) {
+      state.meta.catalogLookupRepairRevision = revision;
+      if (mode === "assistant-content" && state.messages.at(-1)?.role === "assistant" && !state.messages.at(-1)?.tool_calls?.length) state.messages.pop();
+      const instruction = work
+        ? "Correct the citation using the existing native Crossref result. Copy its title, resolver URL and publication date. Do not search again."
+        : `This request needs the actual Crossref work record. Use web_search with query ${JSON.stringify(doi)} and provider "crossref" within the existing search permissions. Report only metadata in the returned record, keeping the publication date at its observed precision. If the lookup fails, explain the limitation.`;
+      state.messages.push({ role: "user", content: instruction });
+      return { action: "retry", detail };
+    }
+    return { action: "stop", reason: "catalog_lookup_unverified", detail,
+      result: "I could not verify this DOI against a Crossref record for this request." };
+  }
   const checksumEvents = /\bsha[-_\u2010-\u2015 ]?256\b/iu.test(candidateResult)
     ? currentContinuationEvidence(state, await store.loadEvents()).events : [];
   const checksums = assessFileChecksumClaims({ text: candidateResult, receipts: nativeFileChecksumReceipts(checksumEvents) });
@@ -32906,6 +32927,25 @@ async function runAgentOnceUnlocked(config) {
       );
       const stepRuntimeConfig = constrainedRecovery?.config || baseStepRuntimeConfig;
       let requestMessages = constrainedRecovery?.messages || state.messages;
+      // Prefer the requested catalog on the first decision in a read-only
+      // application turn. Recovery, workspace work and SCS keep their own order.
+      if (!constrainedRecovery && !config.scsActive && config.provider === "deepseek" &&
+          config.allowWebSearch && !config.allowShellTool && !config.allowFileTools) {
+        const request = state.meta?.goalContract?.currentRequest ?? config.goal;
+        const doi = requestedCrossrefLookup(scopedChatopsEvidenceGoal(request, config.taskProfile));
+        if (doi) {
+          const events = await store.loadEvents();
+          const boundary = events.findLastIndex(e => e.type === "goal.updated" || e.type === "conversation.continued");
+          if (events.findLastIndex(e => e.type === "model.requested" || e.type === "tool.started") <= boundary) {
+            stepRuntimeConfig.preferExactCatalogSearch = true;
+            requestMessages = [...requestMessages, { role: "user",
+              content: `For the requested Crossref lookup, pass this exact identifier as the web_search query: ${JSON.stringify(doi)}. Use the returned title, URL and date at catalog precision.` }];
+          } else if (currentCrossrefWork(events, doi)) {
+            requestMessages = [...requestMessages, { role: "user",
+              content: "The exact Crossref record was retrieved in this request. If it supplies the requested information, finish now using its title, DOI, resolver URL and catalog date. Open another source only if a remaining user requirement needs it." }];
+          }
+        }
+      }
       if (constrainedRecovery) {
         const detail = {
           step,

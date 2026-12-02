@@ -390,6 +390,8 @@ function deepSeekConstrainedReadRequired(config = {}) {
 
 function deepSeekActionOnlyTool(config = {}, messages = [], tools = []) {
   if (normalizeProviderId(config.provider, "") !== "deepseek") return "";
+  if (config.preferExactCatalogSearch === true && Array.isArray(tools) &&
+      tools.some(tool => tool?.type === "function" && tool.function?.name === "web_search")) return "web_search";
   if (!deepSeekConstrainedActionRequired(config, messages)) return "";
   const offeredNames = new Set(
     (Array.isArray(tools) ? tools : [])
