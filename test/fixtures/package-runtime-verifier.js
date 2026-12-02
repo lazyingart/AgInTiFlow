@@ -38,14 +38,14 @@ const boundary=mock.module("node:child_process",{namedExports:{spawnSync(command
   assert.ok(files.length > 0);
   const first = batches.length === 0;
   batches.push({ timeout: options.timeout, concurrency: 2, files });
-  // At five seconds per file, the real 150-file shape cannot finish as one
+  // At five seconds per file, the real 151-file shape cannot finish as one
   // job inside the ten-minute watchdog. The simulated clock never sleeps.
   if (scenario === "timeout" || (scenario === "late-timeout" && !first) ||
       (scenario === "slow" && files.length * 5100 > options.timeout)) {
     return {status:null,signal:"SIGTERM",error:Object.assign(new Error("fixture consumer ETIMEDOUT"),{code:"ETIMEDOUT"}),
       stdout:"fixture-progress-before-timeout\n",stderr:"fixture-stderr-before-timeout\n"};
   }
-  const total = first ? 1955 : scenario === "empty-shard" ? 0 : scenario === "wrong-count" ? 1961 : 1962;
+  const total = first ? 2001 : scenario === "empty-shard" ? 0 : scenario === "wrong-count" ? 1961 : 1962;
   const incomplete = !first && ["failed","cancelled","skipped","todo","unmatched-pass"].includes(scenario);
   let counts = `# tests ${total}\n# pass ${total - Number(incomplete)}\n`;
   for (const field of ["fail","cancelled","skipped","todo"]) {

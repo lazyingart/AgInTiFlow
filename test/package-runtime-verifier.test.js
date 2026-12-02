@@ -27,13 +27,13 @@ function run(scenario){
 for(const scenario of ["normal","slow"])test(`complete consumer cohort succeeds on ${scenario} host without dropping cases`,()=>{
   const result=run(scenario);assert.equal(result.status,0,result.stderr);
   const summary=JSON.parse(result.stdout);
-  assert.equal(summary.consumerTests,3917);assert.equal(summary.passedTests,3917);
+  assert.equal(summary.consumerTests,3963);assert.equal(summary.passedTests,3963);
   assert.equal(summary.cancelledTests,0);assert.equal(summary.skippedTests,0);
   const batches=result.receipt.batches;
-  assert.deepEqual(batches.map(b=>b.files.length),[75,75]);
-  assert.deepEqual(summary.consumerBatches.map(b=>b.tests),[1955,1962]);
+  assert.deepEqual(batches.map(b=>b.files.length),[76,75]);
+  assert.deepEqual(summary.consumerBatches.map(b=>b.tests),[2001,1962]);
   const files=batches.flatMap(b=>b.files);
-  assert.equal(new Set(files).size,150);
+  assert.equal(new Set(files).size,151);
   const sorted=files.toSorted();
   for (const [index,batch] of batches.entries())
     assert.deepEqual(batch.files,sorted.filter((_,i)=>i%2===index));

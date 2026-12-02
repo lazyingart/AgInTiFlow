@@ -118,6 +118,7 @@ try {
     "test/directory-lock-release.test.js",
     "test/restricted-cancellation-observation.test.js",
     "test/restricted-native-call-identity.test.js",
+    "test/restricted-selected-line.test.js",
     "test/restricted-native-failure-classification.test.js",
     "test/restricted-native-finalizer.test.js",
     "test/scs-proof-budget.test.js", "test/output-clause-boundary.test.js",
@@ -156,7 +157,7 @@ try {
     console.error(`Verified packaged batch ${consumerBatches.length}/${batches.length} (${files.length} files, ${tests} cases)`);
   }
   const consumerTests = consumerBatches.reduce((total, batch) => total + batch.tests, 0);
-  assert.equal(consumerTests, 3917, "Required packaged consumer case count");
+  assert.equal(consumerTests, 3963, "Required packaged consumer case count");
   receipt = { version: manifest.version, files: packed.files.length, onlineDependencyResolution: true,
     preferOnline: true, installScriptsDisabled: true, consumerTests, testConcurrency,
     consumerTimeoutMs: batches.length * batchTimeoutMs, batchTimeoutMs, consumerBatches,
