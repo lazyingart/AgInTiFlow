@@ -1009,6 +1009,9 @@ async function routedLeaseFailureCleanupPreservesPinUntilOperationSettles() {
         operationSettled.resolve();
         throw routeContext.signal.reason || new Error("route interrupted");
       });
+      // The drain can finish while the test is reading the lease. Observe the
+      // rejection now and check the original promise in assert.rejects below.
+      routed.catch(() => {});
       await withTimeout(operationStarted.promise, "route operation started");
       await directory.switchRole("execution", nodeB.nodeId, { expectedGeneration: 1 });
       probeFails = true;
