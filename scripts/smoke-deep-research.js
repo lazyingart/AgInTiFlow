@@ -68,7 +68,75 @@ async function checkPublicationDatePrecision() {
   }
 }
 
+async function checkExactDoiLookup() {
+  const doi = "10.1000/example(2)";
+  const item = { DOI: doi, URL: `https://doi.org/${doi}`, title: ["A single work"], published: { "date-parts": [[1948, 7]] } };
+  const single = record => Response.json({ status: "ok", "message-type": "work", message: record });
+  async function lookup(query, args = {}, reply = () => single(item), config = {}) {
+    const calls = [];
+    const result = await searchWeb({ query, ...args }, {
+      ...config,
+      webSearchFetchImpl: async (url, init) => {
+        calls.push({ url: new URL(url), redirect: init.redirect });
+        return reply();
+      },
+    });
+    assert(calls.length === 1, "A DOI lookup should take one catalog request");
+    return { result, ...calls[0] };
+  }
+  for (const [query, provider] of [[doi.toUpperCase(), "crossref"], [`doi: ${doi}`, "scholarly"], [`https://doi.org/${encodeURIComponent(doi)}`, "auto"]]) {
+    const { result, url, redirect } = await lookup(query, { provider });
+    assert(url.origin === "https://api.crossref.org" && decodeURIComponent(url.pathname) === `/works/${doi}` && !url.search,
+      "An entire DOI went to a ranked search instead of the exact catalog record");
+    assert(redirect === "error" && result.ok && result.results.length === 1, "Exact catalog lookup did not return one work");
+    assert(result.results[0].doi === doi && result.results[0].workIdentity === `doi:${doi}` && result.results[0].publishedAt === "1948-07",
+      "The evidence changed the identifier or date precision");
+  }
+  for (const reply of [
+    () => single({ ...item, DOI: doi + ".other" }),
+    () => single({ ...item, URL: item.URL + ".other" }),
+    () => single({ ...item, URL: "https://example.org/" + doi }),
+    () => Response.json({ status: "ok", "message-type": "work-list", message: { items: [item] } }),
+    () => single({ ...item, DOI: undefined }),
+    () => new Response(null, { status: 503 }),
+  ]) {
+    const { result } = await lookup(doi, {}, reply);
+    assert(!result.ok && !result.results?.length, "Unverified response accepted as a DOI match");
+  }
+  for (const [args, reply] of [
+    [{}, () => new Response(null, { status: 404 })],
+    [{ recencyDays: 1 }, () => single(item)],
+    [{ recencyDays: 1 }, () => single({ ...item, published: {} })],
+    [{ blockedDomains: ["doi.org"] }, () => single(item)],
+  ]) {
+    const { result } = await lookup(doi, args, reply);
+    assert(result.ok && result.results.length === 0, "Missing, filtered or undated paper yielded an exact recent result");
+  }
+  const stamp = new Date().toISOString().slice(0, 10).split("-").map(Number);
+  const current = await lookup(doi, { recencyDays: 1 }, () => single({ ...item, published: { "date-parts": [stamp] } }));
+  assert(current.result.results.length === 1, "A current exact record was lost to its date filter");
+  const legacyId = "10.1000/(sici)0123<15::aid-a>3.0.co;2-7";
+  const legacyUrl = "https://dx.doi.org/" + encodeURIComponent(legacyId);
+  const legacy = await lookup(legacyUrl, {}, () => single({ ...item, DOI: legacyId, URL: legacyUrl }));
+  assert(legacy.result.results[0]?.doi === legacyId && decodeURIComponent(legacy.url.pathname) === "/works/" + legacyId,
+    "Legacy punctuation was truncated or sent as URL syntax");
+  let outbound = 0;
+  const privateQuery = await searchWeb({ query: "https://doi.org/10.1000/%74oken%3Dprivate-example" }, {
+    webSearchFetchImpl() { outbound++; },
+  });
+  assert(!privateQuery.ok && privateQuery.blocked && !outbound, "An encoded sensitive query reached the catalog");
+  const list = () => Response.json({ message: { items: [item] } });
+  for (const query of ["background sources discussing " + doi, doi + ",10.1000/second",
+    "https://example.org/" + doi, "https://doi.org/" + doi + "?edition=2"]) {
+    const { url } = await lookup(query, { provider: "crossref" }, list);
+    assert(url.searchParams.get("query.bibliographic") === query, "A broader query was misclassified as one exact DOI");
+  }
+  const explicit = await lookup(doi, {}, () => new Response("<rss/>"), { webSearchProvider: "bing" });
+  assert(explicit.url.hostname === "www.bing.com", "A configured single-provider choice was overridden");
+}
+
 async function main() {
+  await checkExactDoiLookup();
   await checkPublicationDatePrecision();
   const blockedPageRead = checkToolUse({
     toolName: "read_web_page",

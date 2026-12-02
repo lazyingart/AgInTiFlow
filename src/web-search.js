@@ -20,7 +20,7 @@ const MAX_PAGE_BYTES = 5 * 1024 * 1024;
 const MAX_PAGE_CHARS = 40_000;
 const MAX_REDIRECTS = 5;
 const MAX_SOURCE_URL_BYTES = 8 * 1024;
-// Public Crossref list requests: one per second and one in flight. This is
+// Public Crossref requests: one per second and one in flight. This is
 // shared across callers in this process, not a distributed quota/lease proof.
 const crossrefRequests = createReadRequestGate({ minIntervalMs: 1100, maxPending: 32 });
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
@@ -71,7 +71,22 @@ function uniqueStrings(values = []) {
   return [...new Set(values.map((item) => String(item || "").trim()).filter(Boolean))];
 }
 
+const DOI_RESOLVER = /^https?:\/\/(?:dx\.)?doi\.org\/([^\s?#]+)$/i;
+
+function exactDoi(value) {
+  if (typeof value !== "string") return "";
+  const resolver = DOI_RESOLVER.exec(value);
+  let id = value.replace(/^doi:\s*/i, "");
+  if (resolver) {
+    try { id = decodeURIComponent(resolver[1]); } catch { return ""; }
+  }
+  if (!/^10\.\d{4,9}\/[^\s\p{C}\\]+$/u.test(id) || /\/\.{1,2}(?:\/|$)|[,;]10\.\d{4,9}\//i.test(id)) return "";
+  return id.toLowerCase();
+}
+
 function normalizeDoi(value = "") {
+  const exact = exactDoi(value);
+  if (exact) return exact;
   const raw = String(value || "");
   let decoded = raw;
   try {
@@ -183,10 +198,26 @@ function crossrefDate(value = {}) {
   return parts.map((part, i) => String(part).padStart(i === 0 ? 4 : 2, "0")).join("-");
 }
 
-function parseCrossrefJson(body = "") {
+function parseCrossrefJson(body, requestedDoi, since) {
   const payload = JSON.parse(String(body || "{}"));
-  return (payload?.message?.items || []).map((item) => {
+  let items = payload?.message?.items || [];
+  if (requestedDoi) {
+    const item = payload?.message;
+    if (payload.status !== "ok" || payload["message-type"] !== "work" ||
+        typeof item?.DOI !== "string" || item.DOI.toLowerCase() !== requestedDoi ||
+        (item.URL !== undefined && (typeof item.URL !== "string" || !DOI_RESOLVER.test(item.URL) || exactDoi(item.URL) !== requestedDoi))) {
+      throw new Error("Crossref did not return the requested DOI record.");
+    }
+    // Singleton records cannot take list filters. A partial publication date
+    // qualifies only when its earliest possible day is within the requested window.
+    const date = crossrefDate(item.published || item["published-online"] || item.issued);
+    const earliestDay = date.padEnd(10, "-01");
+    if (since && (!date || earliestDay < since)) return [];
+    items = [item];
+  }
+  return items.map((item) => {
     const doi = normalizeDoi(item.DOI || item.URL || "");
+    const resolverUrl = doi ? "https://doi.org/" + doi.split("/").map(encodeURIComponent).join("/") : "";
     const title = Array.isArray(item.title) ? item.title[0] : item.title;
     const authors = (item.author || [])
       .map((author) => [author.given, author.family].filter(Boolean).join(" "))
@@ -197,7 +228,7 @@ function parseCrossrefJson(body = "") {
       .map((link) => link.URL));
     return {
       title: title || doi || "Crossref work",
-      url: item.URL || (doi ? `https://doi.org/${doi}` : ""),
+      url: requestedDoi ? resolverUrl : item.URL || resolverUrl,
       snippet: decodeHtml(item.abstract || [authors.join(", "), item?.["container-title"]?.[0], item.type].filter(Boolean).join("; ")),
       publishedAt: crossrefDate(item.published || item["published-online"] || item.issued),
       doi,
@@ -337,7 +368,9 @@ export function canonicalizeWebUrl(urlString = "") {
         parsed.search = "";
       }
     }
-    if (parsed.pathname !== "/") parsed.pathname = parsed.pathname.replace(/\/+$/, "");
+    if (parsed.pathname.endsWith("/") && parsed.pathname !== "/" && !exactDoi(parsed.href)) {
+      parsed.pathname = parsed.pathname.replace(/\/+$/, "");
+    }
     return parsed.href;
   } catch {
     return String(urlString || "").trim();
@@ -513,7 +546,7 @@ function deferCrossrefResponse(response, defer) {
   defer(delayMs);
 }
 
-async function fetchSearchProvider(provider, query, args, config) {
+async function fetchSearchProvider(provider, query, args, config, requestedDoi) {
   const timeoutMs = Math.min(Math.max(Number(args.timeoutMs) || 12_000, 1_000), 60_000);
   // Queueing consumes the original request budget; acquisition never creates
   // another timeout or grants a new deadline.
@@ -525,6 +558,7 @@ async function fetchSearchProvider(provider, query, args, config) {
     Accept: "text/html,application/xhtml+xml,application/rss+xml,application/json",
   };
   let url;
+  let since;
   if (provider === "duckduckgo-html") {
     url = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
   } else if (provider === "bing-rss") {
@@ -545,12 +579,16 @@ async function fetchSearchProvider(provider, query, args, config) {
     headers["X-Subscription-Token"] = apiKey;
   } else if (provider === "crossref") {
     const search = new URL("https://api.crossref.org/works");
-    search.searchParams.set("query.bibliographic", query);
-    search.searchParams.set("rows", String(Math.min(Math.max(Number(args.maxResults) || 5, 1), MAX_RESULTS)));
-    search.searchParams.set("select", "DOI,title,author,published,published-online,issued,URL,type,abstract,container-title,link,score");
     if (Number(args.recencyDays) > 0) {
-      const since = new Date(Date.now() - Number(args.recencyDays) * 86_400_000).toISOString().slice(0, 10);
-      search.searchParams.set("filter", `from-pub-date:${since}`);
+      since = new Date(Date.now() - Number(args.recencyDays) * 86_400_000).toISOString().slice(0, 10);
+    }
+    if (requestedDoi) {
+      search.pathname += "/" + encodeURIComponent(requestedDoi);
+    } else {
+      search.searchParams.set("query.bibliographic", query);
+      search.searchParams.set("rows", String(Math.min(Math.max(Number(args.maxResults) || 5, 1), MAX_RESULTS)));
+      search.searchParams.set("select", "DOI,title,author,published,published-online,issued,URL,type,abstract,container-title,link,score");
+      if (since) search.searchParams.set("filter", `from-pub-date:${since}`);
     }
     url = search.href;
     headers.Accept = "application/json";
@@ -575,12 +613,16 @@ async function fetchSearchProvider(provider, query, args, config) {
     });
     try {
       if (provider === "crossref") deferCrossrefResponse(response, defer);
+      if (provider === "crossref" && requestedDoi && response.status === 404) {
+        await response.body?.cancel?.();
+        return { provider, status: 404, searchUrl: url, results: [] };
+      }
       if (!response.ok) throw new Error(`${provider} returned HTTP ${response.status}.`);
       const body = (await readBoundedResponse(response, 2 * 1024 * 1024)).toString("utf8");
       let results;
       if (provider === "duckduckgo-html") results = parseDuckDuckGoHtml(body);
       else if (provider === "bing-rss") results = parseBingRss(body);
-      else if (provider === "crossref") results = parseCrossrefJson(body);
+      else if (provider === "crossref") results = parseCrossrefJson(body, requestedDoi, since);
       else if (provider === "arxiv") results = parseArxivAtom(body);
       else {
         const payload = JSON.parse(body);
@@ -803,7 +845,9 @@ export async function searchWeb(args = {}, config = {}) {
   if (Buffer.byteLength(query, "utf8") > MAX_QUERY_BYTES) {
     return { ok: false, toolName: "web_search", error: "Search query is too large." };
   }
-  const privacy = assessPublicWebQuery(query);
+  const requestedDoi = exactDoi(query);
+  let privacy = assessPublicWebQuery(query);
+  if (privacy.allowed && requestedDoi) privacy = assessPublicWebQuery(requestedDoi);
   if (!privacy.allowed) {
     return {
       ok: false,
@@ -847,8 +891,10 @@ export async function searchWeb(args = {}, config = {}) {
     return config.webSearchImpl({ ...args, query, maxResults, domains: allowedDomains, blockedDomains }, config);
   }
 
-  const providers = providerOrder(args.provider, config);
-  const aggregate = aggregateSearchRequested(args.provider, config);
+  const preference = String(args.provider || config.webSearchProvider || "auto").trim().toLowerCase();
+  const selected = requestedDoi && ["auto", "scholarly", "academic", "research", "research-ensemble"].includes(preference) ? "crossref" : preference;
+  const providers = providerOrder(selected, config);
+  const aggregate = aggregateSearchRequested(selected, config);
   const attempts = [];
   let successfulEmpty = null;
   if (aggregate) {
@@ -908,7 +954,7 @@ export async function searchWeb(args = {}, config = {}) {
   }
   for (const provider of providers) {
     try {
-      const attempt = await fetchSearchProvider(provider, query, { ...args, maxResults }, config);
+      const attempt = await fetchSearchProvider(provider, query, { ...args, maxResults }, config, requestedDoi);
       const results = normalizeSearchResults(attempt.results, {
         maxResults,
         allowedDomains,
@@ -925,7 +971,8 @@ export async function searchWeb(args = {}, config = {}) {
         status: attempt.status,
         searchUrl: attempt.searchUrl,
         results,
-        note: results.length ? "" : "No allowed results were parsed from this provider.",
+        note: attempt.status === 404 ? "Crossref has no record for this DOI." :
+          results.length ? "" : "No allowed results were parsed from this provider.",
       };
       if (results.length) return payload;
       successfulEmpty ||= payload;
