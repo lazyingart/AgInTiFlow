@@ -65,7 +65,13 @@ function sourceEntries(toolResult = {}) {
         publishedAt: source?.publishedAt,
         retrievedAt: toolResult.retrievedAt,
       });
-      if (entry) entries.push(entry);
+      if (!entry) continue;
+      // A fresh Crossref row can explicitly withdraw a date. An undated snippet
+      // from another tool does not establish that the bibliographic date changed.
+      if (toolName === "web_search" && source?.provider === "crossref" && source.publishedAt === "") {
+        entry.publishedAt = "";
+      }
+      entries.push(entry);
     }
   };
 
@@ -122,6 +128,7 @@ export function mergeDurableResearchEvidence(existing = [], incoming = [], limit
     if (!entry) return;
     const key = evidenceKey(entry);
     const prior = merged.get(key) || {};
+    if (raw.publishedAt === "") delete prior.publishedAt;
     if (merged.has(key)) merged.delete(key);
     merged.set(key, Object.fromEntries(
       Object.entries({ ...prior, ...entry }).filter(([, value]) => value)

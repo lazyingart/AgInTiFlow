@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { auditResearchSynthesis, deepResearch, RESEARCH_VERSION } from "../src/deep-research.js";
+import { formatDurableResearchEvidence, recordDurableResearchEvidence } from "../src/durable-research-evidence.js";
 import { researchScopeApproval } from "../test/fixtures/research-scope-review.js";
 import { checkToolUse } from "../src/guardrails.js";
 import { flushHousekeeping } from "../src/housekeeping.js";
@@ -37,7 +38,38 @@ function response({ body, url, status = 200, contentType = "text/html", headers 
 const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "aginti-deep-research-smoke-"));
 process.env.AGINTIFLOW_HOME = path.join(tempRoot, ".agintiflow");
 
+async function checkPublicationDatePrecision() {
+  const cases = [
+    [[[2009]], "2009"], [[[1948, 7]], "1948-07"], [[[1950, 10, 1]], "1950-10-01"],
+    [[[2000, 2, 29]], "2000-02-29"], [[[1900, 2, 29]], ""], [[[2024, 0]], ""],
+    [[[2024, 4, 31]], ""], [[[2024], [2025]], ""], [[["2025", null]], ""], [[], ""],
+  ];
+  const items = cases.map(([parts], i) => ({
+    DOI: `10.1000/date-${i}`, title: [`Date precision example ${i}`], published: { "date-parts": parts },
+  }));
+  const result = await searchWeb({ query: "publication dates", provider: "crossref", maxResults: cases.length }, {
+    webSearchFetchImpl: async () => Response.json({ message: { items } }),
+  });
+  assert(result.ok && result.results.length === cases.length, "Missing date precision fixtures");
+  for (const [index, [, expected]] of cases.entries()) {
+    const record = result.results.find(row => row.doi === items[index].DOI);
+    assert(record?.publishedAt === expected, `Incorrect publication date for ${items[index].DOI}`);
+    // A fresh lookup of the same record must replace any older, more precise date.
+    const state = { meta: { durableResearchEvidence: [{
+      url: record.url, title: record.title, publishedAt: "1999-01-01",
+    }] } };
+    recordDurableResearchEvidence(state, { ...result, results: [record] });
+    assert(state.meta.durableResearchEvidence.length === 1, "A repeated lookup duplicated a source");
+    const [context] = formatDurableResearchEvidence(JSON.parse(JSON.stringify(state)).meta.durableResearchEvidence);
+    const saved = context.split(" | ").find(field => field.startsWith("published="));
+    assert(saved === (expected ? `published=${expected}` : undefined), "Session context changed date precision");
+    recordDurableResearchEvidence(state, { toolName: "read_web_page", ok: true, url: record.url, content: "Undated excerpt" });
+    assert((state.meta.durableResearchEvidence[0].publishedAt || "") === expected, "An undated excerpt changed the catalog date");
+  }
+}
+
 async function main() {
+  await checkPublicationDatePrecision();
   const blockedPageRead = checkToolUse({
     toolName: "read_web_page",
     args: { url: "https://docs.example.org/source" },

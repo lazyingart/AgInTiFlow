@@ -119,7 +119,22 @@ test("old completed research is not silently reused under corrected source-addre
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "aginti-source-policy-"));t.after(() => fs.rm(directory, { recursive: true, force: true }));
   const statePath = path.join(directory, "deep-research-old-source.json"), old = JSON.stringify({ version: 17, researchId: "old-source", status: "completed", fingerprint: "old-address-policy" });await fs.writeFile(statePath, old);
   let calls = 0;const result = await deepResearch({ researchId: "old-source", query: "Check a pinned source" }, { provider: "mock", deepResearchDryRun: true, clientFactory() { calls++;throw Error("No dispatch"); } }, { artifactsDir: directory, ensure: async () => {} });
-  assert.equal(RESEARCH_VERSION, 19);assert.equal(result.ok, false);assert.match(result.error, /older or unsupported schema/);assert.equal(calls, 0);assert.equal(await fs.readFile(statePath, "utf8"), old);
+  assert.ok(RESEARCH_VERSION > 17);assert.equal(result.ok, false);assert.match(result.error, /older or unsupported schema/);assert.equal(calls, 0);assert.equal(await fs.readFile(statePath, "utf8"), old);
+});
+
+test("publication dates from a v19 report require fresh catalog evidence", async t => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "aginti-date-policy-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const id = "partial-date", stateFile = path.join(directory, "deep-research-partial-date.json");
+  const old = JSON.stringify({ version: 19, status: "completed", researchId: id,
+    sources: [{ providers: ["crossref"], publishedAt: "2009-01-01" }] });
+  await fs.writeFile(stateFile, old);
+  const result = await deepResearch({ query: "When did the work appear?", researchId: id },
+    { provider: "mock" }, { artifactsDir: directory, ensure: async () => {} });
+  assert.equal(result.ok, false);
+  assert.match(result.error, /older or unsupported schema/);
+  assert.equal(await fs.readFile(stateFile, "utf8"), old);
+  assert.deepEqual(await fs.readdir(directory), [path.basename(stateFile)]);
 });
 
 test("completed pre-peer-binding policy cache is refused without reads or report regeneration", async t => {

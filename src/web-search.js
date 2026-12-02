@@ -168,10 +168,19 @@ function arxivSearchExpression(query = "") {
 }
 
 function crossrefDate(value = {}) {
-  const parts = value?.["date-parts"]?.[0];
-  if (!Array.isArray(parts) || !Number(parts[0])) return "";
-  const [year, month = 1, day = 1] = parts.map(Number);
-  return `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+  const dates = value?.["date-parts"];
+  if (!Array.isArray(dates) || dates.length !== 1) return "";
+  const parts = dates[0];
+  if (!Array.isArray(parts) || parts.length < 1 || parts.length > 3 || !parts.every(Number.isInteger)) return "";
+  const [year, month, day] = parts;
+  if (year < 1 || year > 9999 || (parts.length >= 2 && (month < 1 || month > 12))) return "";
+  if (parts.length === 3) {
+    const date = new Date(0);
+    date.setUTCFullYear(year, month - 1, day);
+    if (day < 1 || day > 31 || date.getUTCMonth() !== month - 1) return "";
+  }
+  // An index may know only the year or month. That precision is part of the evidence.
+  return parts.map((part, i) => String(part).padStart(i === 0 ? 4 : 2, "0")).join("-");
 }
 
 function parseCrossrefJson(body = "") {
