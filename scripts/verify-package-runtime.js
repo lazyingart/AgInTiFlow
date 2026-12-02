@@ -16,9 +16,8 @@ const cache = process.env.npm_config_cache || path.join(os.homedir(), ".npm");
 // Consumer tests include real persisted child runtimes. Bound concurrency rather
 // than letting CPU count decide, and allow the complete set on small CI hosts.
 const testConcurrency = 2;
-// The complete cohort starts and recovers many real child runtimes. Its outer
-// watchdog must accommodate cold two-core CI without changing any case deadline.
-const consumerTimeoutMs = 600_000;
+// Sequential batches keep each watchdog bounded on cold two-core runners.
+const batchTimeoutMs = 600_000;
 const temporary = await fs.mkdtemp(path.join(os.tmpdir(), "aginti-package-runtime-"));
 const env = {
   PATH: process.env.PATH, ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
@@ -135,15 +134,32 @@ try {
   // Node can omit a missing explicit test path when other paths match. Prove
   // the required cohort is actually present before spawning its test runner.
   for (const name of consumerFiles) assert.ok((await fs.lstat(path.join(installed, name))).isFile(), `Required packaged test is absent: ${name}`);
-  const log = run(process.execPath, ["--experimental-test-module-mocks", "--test", `--test-concurrency=${testConcurrency}`, ...consumerFiles], installed, consumerTimeoutMs);
-  // Including the twelve memo proposal cases. Keep the verifier's fixture in sync.
-  assert.match(log, /# tests 3909\n/); assert.match(log, /# fail 0\n/);
-  assert.match(log, /# pass 3909\n/); assert.match(log, /# cancelled 0\n/); assert.match(log, /# skipped 0\n/);
-  const consumerTests = Number(log.match(/^# tests (\d+)$/m)[1]);
-  const passedTests = Number(log.match(/^# pass (\d+)$/m)[1]);
+  assert.equal(new Set(consumerFiles).size, consumerFiles.length, "Duplicate packaged test path");
+  const batches = [[], []];
+  for (const [index, name] of consumerFiles.toSorted().entries()) batches[index % batches.length].push(name);
+  const consumerBatches = [];
+  for (const files of batches) {
+    const start = performance.now();
+    const log = run(process.execPath, ["--experimental-test-module-mocks", "--test", "--test-reporter=tap",
+      `--test-concurrency=${testConcurrency}`, ...files], installed, batchTimeoutMs);
+    const counts = new Map();
+    for (const [, key, value] of log.matchAll(/^# (tests|pass|fail|cancelled|skipped|todo) (\d+)\r?$/gm)) {
+      assert.ok(!counts.has(key), `Duplicate TAP summary: ${key}`);
+      counts.set(key, Number(value));
+    }
+    const tests = counts.get("tests");
+    assert.ok(Number.isSafeInteger(tests) && tests > 0, "Missing or empty consumer batch");
+    assert.equal(counts.get("pass"), tests, "Every consumer case must pass");
+    for (const key of ["fail", "cancelled", "skipped", "todo"]) assert.equal(counts.get(key), 0, key);
+    consumerBatches.push({ files: files.length, tests, durationMs: Math.round(performance.now() - start) });
+    console.error(`Verified packaged batch ${consumerBatches.length}/${batches.length} (${files.length} files, ${tests} cases)`);
+  }
+  const consumerTests = consumerBatches.reduce((total, batch) => total + batch.tests, 0);
+  assert.equal(consumerTests, 3913, "Required packaged consumer case count");
   receipt = { version: manifest.version, files: packed.files.length, onlineDependencyResolution: true,
-    preferOnline: true, installScriptsDisabled: true, consumerTests, testConcurrency, consumerTimeoutMs,
-    passedTests, cancelledTests: 0, skippedTests: 0,
+    preferOnline: true, installScriptsDisabled: true, consumerTests, testConcurrency,
+    consumerTimeoutMs: batches.length * batchTimeoutMs, batchTimeoutMs, consumerBatches,
+    passedTests: consumerTests, cancelledTests: 0, skippedTests: 0,
     consumerDurationMs: Math.round(performance.now() - consumerStarted), failures: 0, cliVersionsVerified: true };
 } finally {
   await fs.rm(temporary, { recursive: true, force: true });
