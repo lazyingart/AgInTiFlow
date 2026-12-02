@@ -103,6 +103,7 @@ try {
     "test/verification-input-freshness.test.js",
     "test/quoted-credential-boundary.test.js", "test/native-quoted-credential-runtime.test.js",
     "test/public-page-connection.test.js", "test/make-intent-evidence.test.js", "test/research-source-address.test.js",
+    "test/catalog-lookup-runtime.test.js",
     "test/restricted-native-history.test.js", "test/restricted-proposal-review.test.js", "test/restricted-source-revocation.test.js",
     "test/restricted-deepseek-http.test.js",
     "test/restricted-flash-alias.test.js",

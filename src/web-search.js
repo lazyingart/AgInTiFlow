@@ -84,6 +84,69 @@ function exactDoi(value) {
   return id.toLowerCase();
 }
 
+// Only an explicit lookup of one identified work creates a catalog obligation.
+// A DOI in quoted code, a formatting example or a request to reuse a citation
+// is not permission to start research.
+export function requestedCrossrefLookup(request) {
+  if (typeof request !== "string" || !/\bcrossref\b/i.test(request)) return "";
+  const prose = request.replace(/```[\s\S]*?(?:```|$)/gu, "");
+  if (/\b(?:how (?:do|can|would|should) I|explain how to|show me how to|write (?:an? )?(?:example|function|script) to)\s+(?:look|query|check|use|search)/iu.test(prose)) return "";
+  if (/(?:\b(?:no|without|skip|avoid|never|do not|don't)\b[^.!?\n]{0,60}\b(?:look\s?up|search|check|quer(?:y|ies)|crossref|network|internet|browse)|(?:不要|无需|不用|禁止).{0,14}(?:查询|检索|搜索|联网|Crossref)|(?:検索|照会).{0,4}(?:不要|せず|しない))/iu.test(prose)) return "";
+  const action = /\b(?:look\s+(?:(?:it|this|that)\s+)?up|check|consult|search|query|verify|retrieve|fetch)\b[^!?\n]{0,130}?\bcrossref\b|\bcrossref\s+(?:lookup|search)\b|(?:在|用|通过|從|从)\s*Crossref.{0,16}(?:查|检索|檢索)|Crossref\s*で.{0,20}(?:検索|調べ|確認)/iu;
+  const instructions = prose.replace(/"[^"\n]*"|`[^`\n]*`|“[^”\n]*”/gu, " ");
+  if (!action.test(instructions)) return "";
+  const ids = new Set();
+  for (const match of prose.matchAll(/(?:https?:\/\/(?:dx\.)?doi\.org\/)?\b10\.\d{4,9}\/[^\s`<>"'，。！？]+/giu)) {
+    let raw = match[0];
+    if (raw.length > MAX_QUERY_BYTES) return "";
+    if (prose[match.index - 1] !== "`" && prose[match.index - 1] !== "<") {
+      raw = raw.replace(/[.,;!?]+$/u, "");
+      const extraClosing = raw.split(")").length - raw.split("(").length;
+      if (extraClosing > 0 && raw.endsWith(")")) {
+        raw = raw.slice(0, -Math.min(extraClosing, raw.match(/\)+$/u)[0].length));
+      }
+    }
+    const id = exactDoi(raw);
+    if (!id || !assessPublicWebQuery(id).allowed) return "";
+    ids.add(id);
+    if (ids.size > 1) return "";
+  }
+  return ids.size === 1 ? [...ids][0] : "";
+}
+
+export function currentCrossrefWork(events, doi) {
+  for (let index = events.length - 1; index >= 0; index--) {
+    const { type, data } = events[index];
+    if (type === "conversation.continued" || type === "goal.updated") break;
+    if (type !== "tool.completed" || data?.toolName !== "web_search" || data.ok !== true ||
+        data.dryRun || data.provider !== "crossref" || data.status !== 200 ||
+        exactDoi(data.query) !== doi || data.searchUrl !== "https://api.crossref.org/works/" + encodeURIComponent(doi) ||
+        !Array.isArray(data.results) || data.results.length !== 1) continue;
+    const work = data.results[0];
+    if (exactDoi(work?.doi) === doi && DOI_RESOLVER.test(work.url) && exactDoi(work.url) === doi) return work;
+  }
+  return null;
+}
+
+// Application consumers commonly request machine-readable citation cards.
+// Validate bibliographic fields at the object that claims the work's identity.
+// A year-only value can summarize a month, but cannot invent extra precision.
+export function catalogCardMatchesWork(answer, work) {
+  let parsed;
+  try { parsed = JSON.parse(answer); } catch { return true; }
+  const pending = [parsed];
+  while (pending.length) {
+    const item = pending.pop();
+    if (!item || typeof item !== "object") continue;
+    if (exactDoi(item.doi) === work.doi && typeof item.publicationDate === "string" &&
+        /^\d{4}(?:-\d{2}){0,2}$/u.test(item.publicationDate)) {
+      if (work.publishedAt !== item.publicationDate && !work.publishedAt?.startsWith(item.publicationDate + "-")) return false;
+    }
+    for (const value of Object.values(item)) if (value && typeof value === "object") pending.push(value);
+  }
+  return true;
+}
+
 function normalizeDoi(value = "") {
   const exact = exactDoi(value);
   if (exact) return exact;
