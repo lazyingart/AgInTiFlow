@@ -38,20 +38,20 @@ const boundary=mock.module("node:child_process",{namedExports:{spawnSync(command
   assert.ok(files.length > 0);
   const first = batches.length === 0;
   batches.push({ timeout: options.timeout, concurrency: 2, files });
-  // At five seconds per file, the real 153-file shape cannot finish as one
+  // At five seconds per file, the real 154-file shape cannot finish as one
   // job inside the ten-minute watchdog. The simulated clock never sleeps.
   if (scenario === "timeout" || (scenario === "late-timeout" && !first) ||
       (scenario === "slow" && files.length * 5100 > options.timeout)) {
     return {status:null,signal:"SIGTERM",error:Object.assign(new Error("fixture consumer ETIMEDOUT"),{code:"ETIMEDOUT"}),
       stdout:"fixture-progress-before-timeout\n",stderr:"fixture-stderr-before-timeout\n"};
   }
-  const total = first ? 2012 : scenario === "empty-shard" ? 0 : scenario === "wrong-count" ? 1970 : 1971;
+  const total = first ? 2015 : scenario === "empty-shard" ? 0 : scenario === "wrong-count" ? 1973 : 1974;
   const incomplete = !first && ["failed","cancelled","skipped","todo","unmatched-pass"].includes(scenario);
   let counts = `# tests ${total}\n# pass ${total - Number(incomplete)}\n`;
   for (const field of ["fail","cancelled","skipped","todo"]) {
     counts += `# ${field} ${Number(!first && scenario === (field === "fail" ? "failed" : field))}\n`;
   }
-  if (!first && scenario === "duplicate-summary") counts += "# pass 1971\n";
+  if (!first && scenario === "duplicate-summary") counts += `# pass ${total}\n`;
   return {...response(counts),status:!first && scenario==="failed"?19:0,stderr:!first && scenario==="failed"?"fixture-nonzero-exit\n":""};
 }}});
 try{await import(new URL("../../scripts/verify-package-runtime.js",import.meta.url));}
