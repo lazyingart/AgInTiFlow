@@ -2172,7 +2172,7 @@ function validateRun(run, scope, threadIds, state) {
   if ((run.status === "running" || run.status === "completed") && (!declaredRunning || run.startedAt === null)) corrupt();
   if (run.status === "starting" && (declaredRunning || run.startedAt !== null)) corrupt();
   const queuedPaperRecovery = run.schedulingState === "queued" && run.paperPlannerCheckpoint !== undefined &&
-    run.paperPlannerCheckpoint.recoveryAttempts > 0 && !run.paperPlannerCheckpoint.continuationStarted &&
+    !run.paperPlannerCheckpoint.continuationStarted &&
     run.paperPlannerCheckpoint.completionText === null && run.cancelRequestedAt === null;
   if (
     (run.status === "starting" && !new Set(["starting", "queued"]).has(run.schedulingState)) ||
@@ -5136,6 +5136,17 @@ function createService(options, { testOnly }) {
     const recoveredAt = timestamp();
     for (const run of state.runs) {
       if (TERMINAL_RUN_STATUSES.has(run.status) || activeRuns.has(run.id)) continue;
+      // Older writers charged every queue reservation. While still queued, the
+      // complete run ledger distinguishes the initial dispatch and actual resumes.
+      if (run.status === "running" && run.schedulingState === "queued" && run.paperPlannerCheckpoint !== undefined) {
+        const priorResumes = run.events.filter(event =>
+          event.type === "run.status" && event.payload.status === "running").length - 1;
+        if (run.paperPlannerCheckpoint.recoveryAttempts > priorResumes) {
+          run.paperPlannerCheckpoint = { ...run.paperPlannerCheckpoint, recoveryAttempts: priorResumes };
+        }
+        run.schedulingState = "running";
+        changed = true;
+      }
       const documentIntents = state.documentCommitIntents.filter((intent) => intent.runId === run.id);
       if (
         documentIntents.length > 0 &&
@@ -5166,11 +5177,11 @@ function createService(options, { testOnly }) {
         activeRuns.set(run.id, entry);
         runQueue.push(entry);
         scheduled.push(entry);
-        run.paperPlannerCheckpoint = { ...run.paperPlannerCheckpoint,
-          recoveryAttempts: run.paperPlannerCheckpoint.recoveryAttempts + 1 };
-        run.schedulingState = "queued";
+        // The scheduler owns this reservation. Keep the last actual execution
+        // phase on disk so a zero-attempt checkpoint remains readable on rollback.
+        const previousEventCount = run.events.length;
         closeOpenTools(run, recoveredAt, "Paper download was interrupted and is queued to resume.");
-        changed = true;
+        if (run.events.length !== previousEventCount) changed = true;
         continue;
       }
       closeOpenTools(run, recoveredAt, "Analysis execution was interrupted.");
@@ -7183,13 +7194,19 @@ function createService(options, { testOnly }) {
         const startedAt = timestamp();
         run.status = "running";
         run.schedulingState = "running";
+        const paperResume = activeRuns.get(runId)?.recoveringPaper ? paperResumeForRun(state, run) : undefined;
+        // Charge the recovered executor in the same durable write that grants it
+        // the run, before it can issue any tool or provider request.
+        if (paperResume) {
+          run.paperPlannerCheckpoint = { ...run.paperPlannerCheckpoint,
+            recoveryAttempts: run.paperPlannerCheckpoint.recoveryAttempts + 1 };
+        }
         run.startedAt ||= startedAt;
         appendEvent(run, "run.status", { status: "running" }, startedAt);
         touchThread(thread, startedAt, { status: "running", lastRunId: runId });
         return {
           changed: true,
-          result: Object.freeze({ input, revisionLineage,
-            ...(activeRuns.get(runId)?.recoveringPaper ? { paperResume: paperResumeForRun(state, run) } : {}) }),
+          result: Object.freeze({ input, revisionLineage, paperResume }),
         };
       });
       if (!prepared) return;
