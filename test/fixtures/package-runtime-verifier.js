@@ -45,7 +45,7 @@ const boundary=mock.module("node:child_process",{namedExports:{spawnSync(command
     return {status:null,signal:"SIGTERM",error:Object.assign(new Error("fixture consumer ETIMEDOUT"),{code:"ETIMEDOUT"}),
       stdout:"fixture-progress-before-timeout\n",stderr:"fixture-stderr-before-timeout\n"};
   }
-  const total = first ? 2005 : scenario === "empty-shard" ? 0 : scenario === "wrong-count" ? 1961 : 1962;
+  const total = first ? 2012 : scenario === "empty-shard" ? 0 : scenario === "wrong-count" ? 1961 : 1962;
   const incomplete = !first && ["failed","cancelled","skipped","todo","unmatched-pass"].includes(scenario);
   let counts = `# tests ${total}\n# pass ${total - Number(incomplete)}\n`;
   for (const field of ["fail","cancelled","skipped","todo"]) {
