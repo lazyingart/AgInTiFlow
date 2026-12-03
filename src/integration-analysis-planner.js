@@ -1035,6 +1035,7 @@ function normalizeRunOptions(value = {}) {
       "onFilePublishIntent",
       "onPaperAcquireIntent",
       "onPaperCheckpoint",
+      "lookupCommittedPaper",
       "onPaperContinuation",
       "onFileCommitIntent",
       "onFinal",
@@ -1054,6 +1055,7 @@ function normalizeRunOptions(value = {}) {
     "onFilePublishIntent",
     "onPaperAcquireIntent",
     "onPaperCheckpoint",
+    "lookupCommittedPaper",
     "onPaperContinuation",
     "onFileCommitIntent",
     "onFinal",
@@ -3815,20 +3817,32 @@ function createPlanner({
             if (executionObligations.minimumSuccessfulExecutions + 1 + Number(documentArtifactIntent.required || fileArtifactRequired) > INTEGRATION_ANALYSIS_MAX_TOOL_CALLS) {
               fail("ANALYSIS_TOOL_LIMIT", "This request exceeds the bounded paper and analysis tool budget.", { status: 400 });
             }
-            await options.onPaperCheckpoint({ selection: paperSelectionRequest(selection),
+            const request = paperSelectionRequest(selection);
+            const paperOnly = !documentArtifactIntent.required && !fileArtifactRequired && !selection.additionalOutputs && !explicitExecution;
+            await options.onPaperCheckpoint({ selection: request,
               additionalOutputs: selection.additionalOutputs, report: completedResearchReport });
             await emitProgress("executing", { toolName: INTEGRATION_PAPER_ACQUISITION_TOOL_NAME, toolCallNumber: 1, executionState: "starting" });
             try {
-              const acquired = await paperAcquisitionClient.acquire(paperSelectionRequest(selection), {
-                signal, onPaperAcquireIntent: options.onPaperAcquireIntent,
-              });
-              for (const artifact of acquired.artifacts) await captureArtifact(artifact);
-              if (await options.onFileCommitIntent(acquired.artifacts) !== true) {
-                fail("ANALYSIS_FILE_COMMIT_AUTHORITY_REQUIRED", "Paper commit was not durably authorized.", { status: 503 });
+              const stored = paperResume && paperOnly && options.lookupCommittedPaper
+                ? await options.lookupCommittedPaper() : null;
+              if (stored) {
+                const selected = await options.onPaperAcquireIntent(request);
+                const artifact = await fileWorkerClient.readCommittedPaper(scope, selected, stored, { signal });
+                // The original artifact and its creation event are already durable.
+                artifactIds.add(artifact.id);
+                artifacts.push(artifact);
+              } else {
+                const acquired = await paperAcquisitionClient.acquire(request, {
+                  signal, onPaperAcquireIntent: options.onPaperAcquireIntent,
+                });
+                for (const artifact of acquired.artifacts) await captureArtifact(artifact);
+                if (await options.onFileCommitIntent(acquired.artifacts) !== true) {
+                  fail("ANALYSIS_FILE_COMMIT_AUTHORITY_REQUIRED", "Paper commit was not durably authorized.", { status: 503 });
+                }
+                assertNotAborted(signal);
+                await fileWorkerClient.commitArtifacts(scope,
+                  { receiptDigest: acquired.receipt.digest, artifacts: acquired.artifacts }, { signal });
               }
-              assertNotAborted(signal);
-              await fileWorkerClient.commitArtifacts(scope,
-                { receiptDigest: acquired.receipt.digest, artifacts: acquired.artifacts }, { signal });
               toolCalls += 1;
               executionStatus = "succeeded";
               await emitProgress("executing", { toolName: INTEGRATION_PAPER_ACQUISITION_TOOL_NAME, toolCallNumber: 1, executionState: "succeeded", artifactCount: artifacts.length });
@@ -3841,7 +3855,7 @@ function createPlanner({
             if (!selection.additionalOutputs) unsupportedCapabilities = unsupportedCapabilities.filter(category => category !== "file");
             messages.splice(messages.length - 1, 0, Object.freeze({ role: "system", content:
               "The selected original source PDF has been retrieved and committed as a download below. This is not generated content. Its full text has not been read or converted. Complete any remaining user request using the available evidence; do not create a substitute PDF." }));
-            if (!documentArtifactIntent.required && !fileArtifactRequired && !selection.additionalOutputs && !explicitExecution) {
+            if (paperOnly) {
               return await finalize({ text: "The original source PDF is ready below.", toolCalls, executionStatus });
             }
             await options.onPaperContinuation();

@@ -6779,6 +6779,32 @@ function createService(options, { testOnly }) {
     });
   }
 
+  function lookupCommittedPaper(scope, threadId, runId) {
+    return inspect(scope, state => {
+      const run = findRun(state, runId);
+      const checkpoint = run.paperPlannerCheckpoint;
+      if (run.threadId !== threadId || !activeRuns.get(runId)?.recoveringPaper ||
+          !checkpoint || checkpoint.additionalOutputs || checkpoint.continuationStarted ||
+          run.cancelRequestedAt !== null || TERMINAL_RUN_STATUSES.has(run.status)) {
+        fail("ANALYSIS_PAPER_AUTHORITY_INVALID", "The paper recovery no longer owns this run.", { status: 409 });
+      }
+      if (state.documentDeletionIntents.some(intent => intent.threadId === threadId)) {
+        fail("ANALYSIS_PAPER_AUTHORITY_INVALID", "The paper is being deleted.", { status: 409 });
+      }
+      const files = state.artifacts.filter(item => item.runId === runId && item.kind === "file");
+      if (files.length === 0) return null;
+      const [file] = files;
+      // readState has bound the receipt, scope, manifest and published event.
+      if (files.length !== 1 || file.workerProfile !== "acquired-paper-v1" ||
+          !paperReceiptMatchesIntent(file.paperReceipt, run.paperAcquisitionIntent) ||
+          !committedPublicArtifactForPriorContext(state, file)) {
+        fail("ANALYSIS_PAPER_AUTHORITY_INVALID", "The selected paper has no unique published commit.", { status: 409 });
+      }
+      return Object.freeze({ receipt: file.paperReceipt, object: { ref: file.workerRef, index: file.bundleIndex,
+        filename: file.spec.filename, mime: file.spec.mime, bytes: file.spec.bytes, sha256: file.spec.sha256 } });
+    });
+  }
+
   async function recordPaperCheckpoint(scope, threadId, runId, value) {
     if (!fileCreationEnabled || !fileWorkerClient) fail("ANALYSIS_PAPER_DISABLED", "Paper acquisition requires the enabled file worker.", { status: 503 });
     const candidate = validatePaperCheckpointCandidate(value);
@@ -7265,7 +7291,9 @@ function createService(options, { testOnly }) {
         runnerInput,
         Object.freeze({
           signal: active.controller.signal,
-          ...(paperResume === undefined ? {} : { paperResume }),
+          ...(paperResume === undefined ? {} : {
+            paperResume, lookupCommittedPaper: () => lookupCommittedPaper(scope, threadId, runId),
+          }),
           ...(revisionMaterial === null ? {} : { priorDocument: revisionMaterial.priorDocument }),
           onProgress: async (progress) => recordProgress(scope, runId, progress),
           onSearchQueryPlan: async (fragments) => {

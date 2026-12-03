@@ -196,7 +196,23 @@ test("the real file-worker client imports and commits a paper with a distinct pr
   await assert.rejects(client.content(scope, content), error => error.code === "FILE_WORKER_INVALID");
   const paperContent = { ...content, profile: metadata.profile };
   assert.equal((await client.content(scope, paperContent)).status, 404);
+  const stored = { receipt: imported.receipt, object: { ...issue.files[0], ref: metadata.workerRef } };
+  const selection = { ...issue.source, pdfUrl: issue.source.sourceUrl, filename: issue.files[0].filename };
+  await assert.rejects(client.readCommittedPaper(scope, selection, stored), { code: "ANALYSIS_FILE_WORKER_UNAVAILABLE" });
   assert.equal((await client.commitArtifacts(scope, { receiptDigest: imported.receipt.digest, artifacts: imported.artifacts })).status, "committed");
+  assert.deepEqual(await client.readCommittedPaper(scope, selection, stored), artifact);
+  for (const [otherScope, otherSelection, otherRecord] of [
+    [{ ...scope, principalId: "fixture-other-paper-owner" }, selection, stored],
+    [{ ...scope, browserSessionId: "0".repeat(64) }, selection, stored],
+    [scope, { ...selection, sourceId: "other-source" }, stored],
+    [scope, { ...selection, pdfUrl: "https://papers.example.org/another.pdf" }, stored],
+    [scope, selection, { ...stored, object: { ...stored.object, sha256: "a".repeat(64) } }],
+  ]) {
+    await assert.rejects(client.readCommittedPaper(otherScope, otherSelection, otherRecord),
+      { code: "ANALYSIS_PAPER_AUTHORITY_INVALID" });
+  }
+  const missingRoute = f.client(async () => new Response("Missing route", { status: 404 }));
+  await assert.rejects(missingRoute.readCommittedPaper(scope, selection, stored), { code: "FILE_WORKER_PROTOCOL_INVALID" });
   const stream = await client.content(scope, paperContent);
   try { assert.deepEqual(Buffer.from(await new Response(stream.body).arrayBuffer()), bytes); }
   finally { stream.cleanup(); }
@@ -206,6 +222,7 @@ test("the real file-worker client imports and commits a paper with a distinct pr
   const deletion = { deletionId: `fdel_${sha256("client-paper")}`, phase: "prepare", objects: [{ ref: metadata.workerRef, runId, receiptDigest: imported.receipt.digest }] };
   await client.deleteObjects(threadScope, deletion);
   await client.deleteObjects(threadScope, { ...deletion, phase: "commit" });
+  await assert.rejects(client.readCommittedPaper(scope, selection, stored), { code: "ARTIFACT_CONTENT_GONE" });
   assert.equal((await client.content(scope, paperContent)).status, 410);
 });
 
