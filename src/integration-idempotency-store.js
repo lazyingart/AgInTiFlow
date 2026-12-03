@@ -682,7 +682,8 @@ export function createFileIntegrationIdempotencyStore(options = {}) {
   }
 
   async function deleteRecord(filePath) {
-    await fs.rm(filePath, { force: true }).catch(() => {});
+    await fs.rm(filePath, { force: true });
+    await fsyncDirectory(path.dirname(filePath));
   }
 
   async function reclaimExpiredPendingRecord(filePath, record, nowMs, expectedRecoveryStage) {
@@ -722,13 +723,15 @@ export function createFileIntegrationIdempotencyStore(options = {}) {
     await fsyncDirectory(path.dirname(filePath));
   }
 
-  async function collectLiveResponsePointers(dirs, nowMs) {
+  async function collectLiveResponsePointers(dirs) {
     const pointers = new Set();
     const files = await listFilesRecursive(dirs.records, { suffix: ".json" });
     for (const file of files) {
       const index = path.basename(file, ".json");
       const record = await readRecord(file, index);
-      const rootsCompletedResponse = record?.state === "completed" && parseIsoMs(record.expiresAt, "record expiresAt") > nowMs;
+      // A replay can hold an expired record's index while reading this sidecar.
+      // The record stays a root until its owner or a later sweep unlinks it.
+      const rootsCompletedResponse = record?.state === "completed";
       const rootsPendingReceipt =
         record?.state === "pending" && record.recoveryStage === "after-result-before-public-response";
       if ((rootsCompletedResponse || rootsPendingReceipt) && record.result?.digest) {
@@ -813,49 +816,73 @@ export function createFileIntegrationIdempotencyStore(options = {}) {
     return true;
   }
 
-  async function pruneExpiredRecord(dirs, file, index, nowMs) {
-    const paths = pathsForIndex(dirs, index);
-    return withDirectoryLock(
-      paths.lock,
-      async () => {
-        const record = await readRecord(file, index);
-        if (!record) return false;
-        if (parseIsoMs(record.expiresAt, "record expiresAt") > nowMs) return true;
-        if (faultInjector) await faultInjector({ phase: "prune-expired-record-read", filePath: file, record: JSON.parse(JSON.stringify(record)) });
-        const retained = await handleExpiredRecordWithHeldLock(file, record, nowMs);
-        if (!retained.recoveryAction) return retained.live;
-        try {
-          return await recoverExpiredRecordWithAuthority(dirs, paths, retained.record, nowMs);
-        } catch (error) {
-          if (error?.code !== "IDEMPOTENCY_RECOVERY_REQUIRED") throw error;
-        }
-        return true;
-      },
-      { waitMs: lockWaitMs, staleMs: staleLockMs }
-    );
+  // A locked index still consumes capacity. Only acquisition contention may be
+  // skipped: integrity, recovery and publication errors inside the lock propagate.
+  async function tryIndexLock(lock, busyResult, operation) {
+    let entered = false;
+    try {
+      return await withDirectoryLock(lock, () => {
+        entered = true;
+        return operation();
+      }, { waitMs: 0, staleMs: staleLockMs });
+    } catch (error) {
+      if (!entered && error?.code === "INTEGRATION_AUTHORITY_BUSY") return busyResult;
+      throw error;
+    }
   }
 
-  async function pruneExpired(dirs, responseLock, nowMs = Date.parse(nowIso(now))) {
+  async function pruneExpiredRecord(dirs, index, nowMs, recoveryDigest) {
+    const paths = pathsForIndex(dirs, index);
+    return tryIndexLock(paths.lock, { live: true }, async () => {
+      const record = await readRecord(paths.record, index);
+      if (!record) return { live: false };
+      if (parseIsoMs(record.expiresAt, "record expiresAt") > nowMs) return { live: true };
+      if (recoveryDigest && record.integrityDigest !== recoveryDigest) return { live: true };
+      if (faultInjector) await faultInjector({ phase: "prune-expired-record-read", filePath: paths.record, record: JSON.parse(JSON.stringify(record)) });
+      const retained = await handleExpiredRecordWithHeldLock(paths.record, record, nowMs);
+      if (!recoveryDigest || !retained.recoveryAction) return retained;
+      try {
+        return { live: await recoverExpiredRecordWithAuthority(dirs, paths, retained.record, nowMs) };
+      } catch (error) {
+        if (error?.code !== "IDEMPOTENCY_RECOVERY_REQUIRED") throw error;
+        return { live: true };
+      }
+    });
+  }
+
+  async function pruneForAdmission(dirs, paths, scope, allowRecovery) {
+    const nowMs = Date.parse(nowIso(now));
     const files = await listFilesRecursive(dirs.records, { suffix: ".json" });
+    const localRecovery = [];
+    const foreignAuthority = [];
     let live = 0;
     for (const file of files) {
       const index = path.basename(file, ".json");
-      if (await pruneExpiredRecord(dirs, file, index, nowMs)) live += 1;
+      const record = await readRecord(file, index);
+      if (!record) continue;
+      if (parseIsoMs(record.expiresAt, "record expiresAt") > nowMs) {
+        live += 1;
+        continue;
+      }
+      const retained = await pruneExpiredRecord(dirs, index, nowMs);
+      if (retained.live) live += 1;
+      if (allowRecovery && retained.recoveryAction) {
+        const belongsToSession = retained.record.principalId === scope.principalId &&
+          retained.record.browserSessionId === scope.browserSessionId;
+        const candidate = { index, digest: retained.record.integrityDigest };
+        if (belongsToSession || retained.recoveryAction === "recover-persisted") localRecovery.push(candidate);
+        else foreignAuthority.push(candidate);
+      }
     }
-    await withDirectoryLock(
-      responseLock,
-      async () => {
-        await pruneOrphanResponses(dirs, await collectLiveResponsePointers(dirs, nowMs));
-      },
-      { waitMs: lockWaitMs, staleMs: staleLockMs }
-    );
-    return live;
-  }
-
-  async function assertCapacityAndPrune(paths, dirs) {
-    if ((await pruneExpired(dirs, paths.responseLock)) >= recordCap) {
-      authorityFail("IDEMPOTENCY_STORE_FULL", "Idempotency record cap is exhausted.");
-    }
+    await withDirectoryLock(paths.responseLock, async () => {
+      await pruneOrphanResponses(dirs, await collectLiveResponsePointers(dirs));
+    }, { waitMs: lockWaitMs, staleMs: staleLockMs });
+    // Reconcile this session's expired claims as before. Consult another
+    // session's recovery authority only when no other slot can be reclaimed.
+    if (live < recordCap) return localRecovery;
+    const candidates = localRecovery.concat(foreignAuthority);
+    if (candidates.length) return candidates;
+    authorityFail("IDEMPOTENCY_STORE_FULL", "Idempotency record cap is exhausted.");
   }
 
   async function loadResponse(dirs, record) {
@@ -1027,49 +1054,46 @@ export function createFileIntegrationIdempotencyStore(options = {}) {
     );
   }
 
-  async function ensureCapacity(paths, dirs) {
-    await withDirectoryLock(
-      paths.transactionLock,
-      () => assertCapacityAndPrune(paths, dirs),
-      { waitMs: lockWaitMs, staleMs: staleLockMs }
-    );
-  }
-
   async function claimNewWithCapacity(dirs, paths, index, scope) {
-    return withDirectoryLock(
-      paths.transactionLock,
-      async () => {
-        await assertCapacityAndPrune(paths, dirs);
-        return withDirectoryLock(
-          paths.lock,
-          async () => {
-            const existing = await readRecord(paths.record, index);
-            if (existing) return Object.freeze({ retryExisting: true });
-            const claimedAt = now();
-            const pendingOwner = await currentProcessOwner({ now });
-            const pending = buildRecordBase(scope, index, claimedAt, retentionMs);
-            await writeRecord(paths.record, {
-              ...pending,
-              state: "pending",
-              pendingOwner,
-              recoveryStage: "before-dispatch",
-              leaseExpiresAt: safeIsoPlus(claimedAt, pendingLeaseMs),
-            }, "pending-before-dispatch");
+    let allowRecovery = true;
+    for (;;) {
+      const claim = await withDirectoryLock(paths.transactionLock, async () => {
+        // A competing claim may have taken the last slot for this very key.
+        if (await readRecord(paths.record, index)) return { retryExisting: true };
+        const recover = await pruneForAdmission(dirs, paths, scope, allowRecovery);
+        if (recover.length) return { recover };
+        return tryIndexLock(paths.lock, { retryExisting: true }, async () => {
+          const claimedAt = now();
+          const pendingOwner = await currentProcessOwner({ now });
+          const pending = buildRecordBase(scope, index, claimedAt, retentionMs);
+          await writeRecord(paths.record, {
+            ...pending,
+            state: "pending",
+            pendingOwner,
+            recoveryStage: "before-dispatch",
+            leaseExpiresAt: safeIsoPlus(claimedAt, pendingLeaseMs),
+          }, "pending-before-dispatch");
 
-            await writeRecord(paths.record, {
-              ...pending,
-              state: "pending",
-              pendingOwner,
-              recoveryStage: "after-dispatch-before-result",
-              leaseExpiresAt: safeIsoPlus(claimedAt, pendingLeaseMs),
-            }, "pending-after-dispatch");
-            return Object.freeze({ dispatch: true, pending: { ...pending, pendingOwner } });
-          },
-          { waitMs: lockWaitMs, staleMs: staleLockMs }
-        );
-      },
-      { waitMs: lockWaitMs, staleMs: staleLockMs }
-    );
+          await writeRecord(paths.record, {
+            ...pending,
+            state: "pending",
+            pendingOwner,
+            recoveryStage: "after-dispatch-before-result",
+            leaseExpiresAt: safeIsoPlus(claimedAt, pendingLeaseMs),
+          }, "pending-after-dispatch");
+          return Object.freeze({ dispatch: true, pending: { ...pending, pendingOwner } });
+        });
+      }, { waitMs: lockWaitMs, staleMs: staleLockMs });
+      if (!claim.recover) return claim;
+
+      // Recovery can wait for a different service. Recheck under the index
+      // lock alone, then count and claim atomically under the transaction lock.
+      allowRecovery = false;
+      for (const candidate of claim.recover) {
+        const result = await pruneExpiredRecord(dirs, candidate.index, Date.parse(nowIso(now)), candidate.digest);
+        if (!result.live) break;
+      }
+    }
   }
 
   async function markFailedIfStillPending(paths, index, scope, pending, error) {
