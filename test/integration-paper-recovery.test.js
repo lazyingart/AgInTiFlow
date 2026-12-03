@@ -9,6 +9,9 @@ import {
   createTestOnlyIntegrationAnalysisSessionService,
   serializeIntegrationAnalysisStateForPersistence,
 } from "../src/integration-analysis-session-service.js";
+import { assertAnalysisPrelistenRecoveryProof, INTEGRATION_ANALYSIS_PRELISTEN_RECOVERY_SCHEMA_VERSION } from "../src/integration-api.js";
+import { createFileIntegrationIdempotencyStore } from "../src/integration-idempotency-store.js";
+import { contractDigest } from "../src/integration-policy.js";
 import { INTEGRATION_ANALYSIS_STATE_PERSISTENCE_MODES as MODES } from "../src/integration-analysis-state-persistence.js";
 import { validatePaperCheckpoint, PAPER_RECOVERY_ATTEMPTS } from "../src/integration-paper-checkpoint.js";
 import { createPaperHttpWorker } from "./fixtures/paper-worker.js";
@@ -170,6 +173,46 @@ test("checkpoint has a bounded exact schema", async t => {
   }
 });
 
+async function checkRouterRecoveryProof(opened, parent) {
+  const store = createFileIntegrationIdempotencyStore({ rootDir: path.join(parent, "idempotency") });
+  const idempotencyRecovery = await store.recoverBeforeListen();
+  const signed = fields => Object.freeze({ ...fields, digest: contractDigest(fields) });
+  function check(stateRecovery, service) {
+    const proof = signed({ schemaVersion: INTEGRATION_ANALYSIS_PRELISTEN_RECOVERY_SCHEMA_VERSION, owner: "aginti",
+      beforeListen: true, listenerCreatedBeforeRecovery: false, statePersistenceMode: stateRecovery.statePersistenceMode,
+      stateRecovery, idempotencyRecovery, bounded: true, timeoutMs: 1000 });
+    assert.equal(assertAnalysisPrelistenRecoveryProof(proof, service, store), proof);
+  }
+  check(opened.proof, opened.service); // 16 admitted and 4 deferred in the native scan below.
+
+  // Exercise accounting independently of integrity and inter-object identity.
+  // Give every synthetic case its own valid digest and matching owner reference.
+  const { digest, rescheduledPaperRuns, deferredPaperRuns, ...ordinary } = opened.proof;
+  function checkFields(fields) {
+    const state = signed(fields);
+    check(state, { getStartupRecoveryProof: () => state });
+  }
+  const mixed = { ...ordinary, nonterminalRunsRecovered: 2, nonterminalRunsRemaining: 18,
+    pendingDocumentIntentsObserved: 3, deferredOptionalDocumentRuns: 1,
+    rescheduledPaperRuns, deferredPaperRuns: 1 };
+  checkFields(mixed);
+  checkFields({ ...ordinary, nonterminalRunsRemaining: 0, nonterminalRunsRecovered: 20 });
+  const compatible = { ...ordinary, statePersistenceMode: MODES.r67CompatibleV2, performed: false, scopeCount: null,
+    nonterminalRunsObserved: null, nonterminalRunsRecovered: 0, nonterminalRunsRemaining: null,
+    deferredOptionalDocumentRuns: null, pendingDocumentIntentsObserved: null, recoveryScopeDigests: Object.freeze([]) };
+  checkFields(compatible);
+  for (const invalid of [
+    { ...ordinary, rescheduledPaperRuns }, { ...ordinary, deferredPaperRuns },
+    { ...mixed, rescheduledPaperRuns: 0, deferredPaperRuns: 0 },
+    { ...mixed, rescheduledPaperRuns: -1 }, { ...mixed, deferredPaperRuns: 1.5 }, { ...mixed, deferredPaperRuns: "1" },
+    { ...mixed, nonterminalRunsRemaining: 17 }, { ...mixed, nonterminalRunsRecovered: 3 },
+    { ...mixed, pendingDocumentIntentsObserved: 0 }, { ...mixed, pendingDocumentIntentsObserved: 21 },
+    { ...mixed, unexpectedCount: 0 }, { ...compatible, rescheduledPaperRuns, deferredPaperRuns },
+  ]) {
+    assert.throws(() => checkFields(invalid), { code: "AGENT_UNAVAILABLE" });
+  }
+}
+
 test("startup shares the bounded queue, drains deferred owners, and honors queued cancellation", async t => {
   const worker = await createPaperHttpWorker(t);
   const stateRoot = path.join(worker.parent, "combined");
@@ -204,6 +247,7 @@ test("startup shares the bounded queue, drains deferred owners, and honors queue
     assert.equal(opened.proof.rescheduledPaperRuns, 16);
     assert.equal(opened.proof.deferredPaperRuns, 4);
     assert.equal(opened.proof.nonterminalRunsRemaining, 20);
+    await checkRouterRecoveryProof(opened, worker.parent);
     for (let attempt = 0; running < 2 && attempt < 200; attempt += 1) await new Promise(resolve => setTimeout(resolve, 10));
     assert.equal(running, 2);
     // The first two admitted scopes hold the executors. The third is in the

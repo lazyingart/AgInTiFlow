@@ -899,7 +899,7 @@ function assertAnalysisMutationRecoveryAuthority(value) {
   return assertCanonicalProofDigest(proof, "analysis mutation recovery authority");
 }
 
-function assertAnalysisPrelistenRecoveryProof(value, sessionService, idempotencyStore) {
+export function assertAnalysisPrelistenRecoveryProof(value, sessionService, idempotencyStore) {
   let stateRecovery;
   let idempotencyRecovery;
   try {
@@ -923,7 +923,7 @@ function assertAnalysisPrelistenRecoveryProof(value, sessionService, idempotency
   ];
   const state = exactDataObject(
     proof.stateRecovery,
-    stateKeys,
+    [...stateKeys, "rescheduledPaperRuns", "deferredPaperRuns"],
     stateKeys,
     "analysis state startup recovery proof",
     { frozen: true }
@@ -942,6 +942,19 @@ function assertAnalysisPrelistenRecoveryProof(value, sessionService, idempotency
   const native = proof.statePersistenceMode === INTEGRATION_ANALYSIS_STATE_PERSISTENCE_MODES.nativeV3;
   const compatible =
     proof.statePersistenceMode === INTEGRATION_ANALYSIS_STATE_PERSISTENCE_MODES.r67CompatibleV2;
+  let pendingPaperRuns = 0;
+  const hasScheduledPapers = Object.hasOwn(state, "rescheduledPaperRuns");
+  const hasDeferredPapers = Object.hasOwn(state, "deferredPaperRuns");
+  if (hasScheduledPapers || hasDeferredPapers) {
+    const { rescheduledPaperRuns, deferredPaperRuns } = state;
+    if (!native || !hasScheduledPapers || !hasDeferredPapers ||
+        !Number.isSafeInteger(rescheduledPaperRuns) || rescheduledPaperRuns < 0 ||
+        !Number.isSafeInteger(deferredPaperRuns) || deferredPaperRuns < 0 ||
+        (rescheduledPaperRuns === 0 && deferredPaperRuns === 0)) {
+      throw new IntegrationApiError("AGENT_UNAVAILABLE", "Paper startup recovery counts are invalid.", { status: 503 });
+    }
+    pendingPaperRuns = rescheduledPaperRuns + deferredPaperRuns;
+  }
   if (
     proof.schemaVersion !== INTEGRATION_ANALYSIS_PRELISTEN_RECOVERY_SCHEMA_VERSION ||
     proof.owner !== "aginti" || proof.beforeListen !== true ||
@@ -956,12 +969,14 @@ function assertAnalysisPrelistenRecoveryProof(value, sessionService, idempotency
       ? (!Number.isSafeInteger(state.scopeCount) || state.scopeCount < 0 ||
         !Number.isSafeInteger(state.nonterminalRunsObserved) || state.nonterminalRunsObserved < 0 ||
         !Number.isSafeInteger(state.nonterminalRunsRecovered) || state.nonterminalRunsRecovered < 0 ||
+        !Number.isSafeInteger(state.nonterminalRunsRemaining) || state.nonterminalRunsRemaining < 0 ||
         !Number.isSafeInteger(state.deferredOptionalDocumentRuns) ||
         state.deferredOptionalDocumentRuns < 0 ||
-        state.nonterminalRunsRecovered + state.deferredOptionalDocumentRuns !== state.nonterminalRunsObserved ||
-        state.nonterminalRunsRemaining !== state.deferredOptionalDocumentRuns ||
+        state.nonterminalRunsRecovered + state.nonterminalRunsRemaining !== state.nonterminalRunsObserved ||
+        state.nonterminalRunsRemaining !== state.deferredOptionalDocumentRuns + pendingPaperRuns ||
         !Number.isSafeInteger(state.pendingDocumentIntentsObserved) ||
-        state.pendingDocumentIntentsObserved < 0)
+        state.pendingDocumentIntentsObserved < state.deferredOptionalDocumentRuns ||
+        state.pendingDocumentIntentsObserved > state.nonterminalRunsObserved)
       : (state.scopeCount !== null || state.nonterminalRunsObserved !== null ||
         state.nonterminalRunsRecovered !== 0 || state.nonterminalRunsRemaining !== null ||
         state.deferredOptionalDocumentRuns !== null ||
