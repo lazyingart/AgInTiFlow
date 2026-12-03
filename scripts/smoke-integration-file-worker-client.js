@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
+import { errorResponse } from "./test-document-worker-fixture.js";
 import { INTEGRATION_ANALYSIS_PLANNER_SCHEMA_VERSION } from "../src/integration-analysis-planner.js";
 import { createTestOnlyIntegrationAnalysisSessionService } from "../src/integration-analysis-session-service.js";
 import {
@@ -93,11 +94,9 @@ try {
           },
         });
       }
-      return Response.json({ error: { code: "NOT_FOUND" } }, { status: 404 });
+      return errorResponse(404, "NOT_FOUND");
     } catch (error) {
-      return Response.json({ error: { code: error?.code || "INTERNAL_ERROR" } }, {
-        status: Number(error?.status || 500),
-      });
+      return errorResponse(Number(error?.status || 500), error?.code || "INTERNAL_ERROR");
     }
   };
   const client = createTestOnlyIntegrationFileWorkerClient({

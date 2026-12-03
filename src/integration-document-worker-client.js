@@ -414,10 +414,13 @@ async function readBoundedBytes(response, maximumBytes, signal) {
   const chunks = [];
   let total = 0;
   let complete = false;
+  const cancel = () => { reader.cancel().catch(() => {}); };
+  signal.addEventListener("abort", cancel, { once: true });
   try {
     for (;;) {
       if (signal.aborted) throw signal.reason || new Error("document worker request aborted");
       const { done, value } = await reader.read();
+      signal.throwIfAborted();
       if (done) {
         complete = true;
         break;
@@ -427,13 +430,13 @@ async function readBoundedBytes(response, maximumBytes, signal) {
       }
       total += value.byteLength;
       if (total > maximumBytes) {
-        await reader.cancel().catch(() => {});
         fail("DOCUMENT_WORKER_PROTOCOL_INVALID", "Document worker response exceeded its bound.", { status: 502 });
       }
       chunks.push(Buffer.from(value));
     }
   } finally {
-    if (!complete) await reader.cancel(signal.reason).catch(() => {});
+    signal.removeEventListener("abort", cancel);
+    if (!complete) cancel();
     reader.releaseLock?.();
   }
   if (total !== Number(declared)) {
@@ -459,7 +462,7 @@ async function readJsonResponse(response, signal, maximumBytes = MAX_JSON_RESPON
   return parseJson(await readBoundedBytes(response, maximumBytes, signal), "Document worker response");
 }
 
-async function workerError(response, signal) {
+export async function readDocumentWorkerErrorCode(response, signal) {
   exactSecurityHeaders(response);
   if (response.headers.get("content-type") !== "application/json; charset=utf-8") {
     discardBody(response, new Error("document worker error content type invalid"));
@@ -1097,7 +1100,7 @@ function createClient(optionsValue, { testOnly }) {
         signal: abort.signal,
       });
       if (response.status !== 200) {
-        const code = await workerError(response, abort.signal);
+        const code = await readDocumentWorkerErrorCode(response, abort.signal);
         throw translateWorkerCode(code, response.status);
       }
       return validateCapabilities(await readJsonResponse(response, abort.signal, 16 * 1024));
@@ -1266,7 +1269,7 @@ function createClient(optionsValue, { testOnly }) {
             signal: issueAbort.signal,
           });
           if (response.status !== 200) {
-            const code = await workerError(response, issueAbort.signal);
+            const code = await readDocumentWorkerErrorCode(response, issueAbort.signal);
             if (
               response.status === 410 &&
               code === "ARTIFACT_CONTENT_GONE" &&
@@ -1384,7 +1387,7 @@ function createClient(optionsValue, { testOnly }) {
         signal: abort.signal,
       });
       if (response.status !== 200) {
-        const code = await workerError(response, abort.signal);
+        const code = await readDocumentWorkerErrorCode(response, abort.signal);
         throw translateWorkerCode(code, response.status);
       }
       return parseCompileResponse(await readJsonResponse(response, abort.signal), request, scope);
@@ -1477,7 +1480,7 @@ function createClient(optionsValue, { testOnly }) {
         signal: abort.signal,
       });
       if (response.status !== 200) {
-        const code = await workerError(response, abort.signal);
+        const code = await readDocumentWorkerErrorCode(response, abort.signal);
         throw translateWorkerCode(code, response.status);
       }
       const commit = validateCommitResponse(await readJsonResponse(response, abort.signal), request);
@@ -1539,13 +1542,13 @@ function createClient(optionsValue, { testOnly }) {
         signal: abort.signal,
       });
       if ([404, 410, 416].includes(response.status)) {
-        const code = await workerError(response, abort.signal);
+        const code = await readDocumentWorkerErrorCode(response, abort.signal);
         abort.cleanup();
         return Object.freeze({ status: response.status, workerCode: code });
       }
       if (response.status !== (request.range === undefined ? 200 : 206)) {
         if (Object.values(ERROR_STATUS).includes(response.status)) {
-          const code = await workerError(response, abort.signal);
+          const code = await readDocumentWorkerErrorCode(response, abort.signal);
           throw translateWorkerCode(code, response.status);
         }
         discardBody(response, new Error("unexpected document worker content status"));
@@ -1626,7 +1629,7 @@ function createClient(optionsValue, { testOnly }) {
         signal: abort.signal,
       });
       if (response.status !== 200) {
-        const code = await workerError(response, abort.signal);
+        const code = await readDocumentWorkerErrorCode(response, abort.signal);
         throw translateWorkerCode(code, response.status);
       }
       return validateDeleteResponse(await readJsonResponse(response, abort.signal), request);

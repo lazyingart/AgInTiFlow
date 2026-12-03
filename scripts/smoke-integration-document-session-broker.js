@@ -216,7 +216,9 @@ function createDocumentRunner(fixture, client, controls = {}) {
       await options.onArtifact?.(compiled.artifacts[1]);
       const authorized = await options.onDocumentCommitIntent?.(compiled.artifacts);
       assert.equal(authorized, true);
-      if (input.prompt === EXPIRED_STAGED_PAIR_PROMPT) fixture.staged.clear();
+      if (input.prompt === EXPIRED_STAGED_PAIR_PROMPT) {
+        for (const { ref } of fixture.staged.get(compiled.receipt.digest).artifacts) fixture.tombstoned.add(ref);
+      }
       if (input.prompt === CANCEL_AFTER_PAIR_PROMPT) {
         controls.pairAuthorized?.resolve();
         await controls.releasePairCommit?.promise;
@@ -1020,8 +1022,8 @@ async function pendingCommitRestartRoundTrip(temporaryRoot) {
   }
 }
 
-async function pendingCommitWithoutOptionalWorkerDoesNotBlockCoreTraffic(temporaryRoot) {
-  const stateRoot = path.join(temporaryRoot, "pending-commit-worker-absent-startup");
+async function pendingCommitDoesNotBlockCoreTraffic(temporaryRoot, configured) {
+  const stateRoot = path.join(temporaryRoot, configured ? "pending-commit-route-outage" : "pending-commit-worker-absent-startup");
   const fixture = createDocumentWorkerFixture();
   const client = fixture.client();
   const runner = createDocumentRunner(fixture, client);
@@ -1046,16 +1048,28 @@ async function pendingCommitWithoutOptionalWorkerDoesNotBlockCoreTraffic(tempora
     assert.equal(before.envelope.state.documentCommitIntents[0].status, "pending");
     await service.close({ mode: "wait" });
 
+    fixture.setAvailable(true);
+    if (configured) fixture.failNextCommit("NOT_FOUND");
+    const commits = () => fixture.calls.filter(({ pathname }) => pathname === "/artifact/v1/commit").length;
+    const attemptsBefore = commits();
     service = createTestOnlyIntegrationAnalysisSessionService({
       analysisRunner: runner,
       stateRoot,
-      documentWorkerEnabled: false,
+      documentWorkerEnabled: configured,
+      ...(configured ? { documentWorkerClient: client } : {}),
     });
     const recovery = await service.recoverBeforeListen({ timeoutMs: 5_000 });
     assert.equal(recovery.beforeListen, true);
+    assert.equal(commits() - attemptsBefore, Number(configured));
+    assert.equal(recovery.nonterminalRunsObserved, 1);
+    assert.equal(recovery.nonterminalRunsRecovered, 0);
+    assert.equal(recovery.nonterminalRunsRemaining, 1);
+    assert.equal(recovery.deferredOptionalDocumentRuns, 1);
+    fixture.setAvailable(false);
     const pending = await persistedState(stateRoot);
     assert.equal(pending.envelope.state.runs.find(({ id }) => id === runId).status, "running");
-    assert.equal(pending.envelope.state.documentCommitIntents[0].status, "pending");
+    assert.deepEqual(pending.envelope.state.documentCommitIntents, before.envelope.state.documentCommitIntents);
+    assert.deepEqual(pending.envelope.state.artifacts, before.envelope.state.artifacts);
     const ordinaryThread = await service.createThread({ title: "Ordinary traffic" }, context());
     const ordinary = await service.startRun(
       { threadId: ordinaryThread.thread.id, input: { text: "What is 7 + 8?" } },
@@ -1063,6 +1077,10 @@ async function pendingCommitWithoutOptionalWorkerDoesNotBlockCoreTraffic(tempora
     );
     await service.waitForIdle();
     assert.equal((await service.getRunStatus({ runId: ordinary.run.id }, context())).run.status, "completed");
+    if (configured) {
+      fixture.setAvailable(true);
+      assert.equal((await service.getRunStatus({ runId }, context())).run.status, "completed");
+    }
   } finally {
     await service.close({ mode: "abort" }).catch(() => {});
   }
@@ -1361,7 +1379,8 @@ async function main() {
     await threadDeletionKeepsIntentWhenAbsenceProbeIsUnavailable(temporaryRoot);
     await cancellationAfterPublishedCommitCompletesTruthfully(temporaryRoot);
     await pendingCommitRestartRoundTrip(temporaryRoot);
-    await pendingCommitWithoutOptionalWorkerDoesNotBlockCoreTraffic(temporaryRoot);
+    await pendingCommitDoesNotBlockCoreTraffic(temporaryRoot, false);
+    await pendingCommitDoesNotBlockCoreTraffic(temporaryRoot, true);
     await expiredStagedPairFailsTruthfullyWithoutThreadLock(temporaryRoot);
     await committedCrashBoundariesCompleteExactlyOnce(temporaryRoot);
     await legacyV2MigrationRejectsCloudDocumentBytes(temporaryRoot);

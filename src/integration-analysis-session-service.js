@@ -4779,7 +4779,9 @@ function createService(options, { testOnly }) {
           let papers = 0;
           for (const run of state.runs) {
             if (TERMINAL_RUN_STATUSES.has(run.status)) continue;
-            if (isPendingOptionalDocumentRun(state, run)) {
+            // Reconciliation has tried each inactive pending intent with a configured
+            // client. An ambiguous reply leaves the validated intent available for retry.
+            if (!activeRuns.has(run.id) && hasPendingDocumentCommitIntent(state, run.id)) {
               deferred += 1;
             } else if (activeRuns.get(run.id)?.recoveringPaper) {
               rescheduledPaperRuns += 1;
@@ -5045,13 +5047,6 @@ function createService(options, { testOnly }) {
     return state.runs.filter((run) => hasPendingOptionalDocumentWork(state, run)).length;
   }
 
-  function isPendingOptionalDocumentRun(state, run) {
-    return state.documentCommitIntents.some((intent) =>
-      intent.runId === run.id && intent.status === "pending" &&
-      (isFileWorkerCommitIntent(intent) ? fileWorkerClient === undefined : documentWorkerClient === undefined)
-    );
-  }
-
   function canRecoverPaper(run) {
     const checkpoint = run.paperPlannerCheckpoint;
     return fileCreationEnabled && analysisRunner.attestation?.sourcePaperAcquisitionConfigured === true &&
@@ -5147,8 +5142,7 @@ function createService(options, { testOnly }) {
     const irrecoverableReceipts = new Set();
     const irrecoverableRefs = new Set();
     const terminalCommitLoss = (error) =>
-      error.status === 404 ||
-      error.status === 410 ||
+      (error.status === 410 && error.workerCode === "ARTIFACT_CONTENT_GONE") ||
       (error.status === 409 && error.workerCode === "IDEMPOTENCY_CONFLICT");
     for (const intent of state.documentCommitIntents.filter(({ status }) => status === "pending")) {
       const fileWorkerIntent = isFileWorkerCommitIntent(intent);
@@ -5190,20 +5184,9 @@ function createService(options, { testOnly }) {
           throw error;
         }
         if (error.code === "ANALYSIS_CANCELLED") throw error;
-        const transient =
-          error.retryable === true &&
-          (error.workerCode === "" || new Set(["WORKER_UNAVAILABLE", "WORKER_STATE_UNAVAILABLE"]).has(error.workerCode));
-        if (transient) {
-          // A tunnel timeout or explicitly unavailable worker is retryable;
-          // retain the exact pair and its authority for the next scoped poll.
-          continue;
-        }
-        if (!terminalCommitLoss(error)) {
-          continue;
-        }
-        // Only authenticated absence or exact idempotency conflict is
-        // authoritative loss. Auth, internal, timeout, and protocol failures
-        // retain the byte-for-byte pending intent for a later recovery pass.
+        // Even a canonical NOT_FOUND can originate before authentication when the
+        // commit route is unmounted. Only a tombstone or exact conflict settles loss.
+        if (!terminalCommitLoss(error)) continue;
         irrecoverableReceipts.add(intent.receiptDigest);
         for (const object of intent.objects) irrecoverableRefs.add(object.ref);
         const failedAt = timestamp();

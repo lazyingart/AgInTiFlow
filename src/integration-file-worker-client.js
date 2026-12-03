@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { Readable } from "node:stream";
 import { types as utilTypes } from "node:util";
 
+import { IntegrationDocumentWorkerError, readDocumentWorkerErrorCode } from "./integration-document-worker-client.js";
 import { sanitizeIntegrationArtifact } from "./integration-artifacts.js";
 import {
   validateAgintiBrowserSession,
@@ -209,6 +210,10 @@ function abortFor(signal, timeoutMs) {
   timer.unref?.();
   return Object.freeze({
     signal: controller.signal,
+    throwIfAborted() {
+      if (signal?.aborted) fail("ANALYSIS_CANCELLED", "File worker request was cancelled.", { status: 499, cause: signal.reason });
+      if (controller.signal.aborted) fail("ANALYSIS_FILE_WORKER_UNAVAILABLE", "File worker request timed out.", { status: 503 });
+    },
     cleanup() {
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
@@ -216,13 +221,14 @@ function abortFor(signal, timeoutMs) {
   });
 }
 
-async function readJson(response, signal) {
+async function readJson(response, abort) {
+  const { signal } = abort;
+  abort.throwIfAborted();
   const declared = response.headers.get("content-length");
   if (declared !== null && (!/^(?:0|[1-9][0-9]*)$/u.test(declared) || Number(declared) > MAXIMUM_JSON_BYTES)) {
     response.body?.cancel?.().catch?.(() => {});
     fail("FILE_WORKER_PROTOCOL_INVALID", "File worker JSON length is invalid.", { status: 502 });
   }
-  if (signal?.aborted) throw signal.reason;
   if (!response.body || typeof response.body.getReader !== "function") {
     fail("FILE_WORKER_PROTOCOL_INVALID", "File worker JSON stream is unavailable.", { status: 502 });
   }
@@ -230,10 +236,15 @@ async function readJson(response, signal) {
   const chunks = [];
   let size = 0;
   let complete = false;
+  const cancel = () => { reader.cancel().catch(() => {}); };
+  signal.addEventListener("abort", cancel, { once: true });
   try {
     while (true) {
-      if (signal?.aborted) throw signal.reason;
-      const next = await reader.read();
+      const next = await reader.read().catch(() => {
+        abort.throwIfAborted();
+        fail("ANALYSIS_FILE_WORKER_UNAVAILABLE", "File worker response could not be read.", { status: 503 });
+      });
+      abort.throwIfAborted();
       if (next.done) break;
       size += next.value.byteLength;
       if (size > MAXIMUM_JSON_BYTES) fail("FILE_WORKER_PROTOCOL_INVALID", "File worker JSON is too large.", { status: 502 });
@@ -242,18 +253,28 @@ async function readJson(response, signal) {
     if (declared !== null && Number(declared) !== size) fail("FILE_WORKER_PROTOCOL_INVALID", "File worker JSON length is inconsistent.", { status: 502 });
     complete = true;
   } finally {
-    if (!complete) await reader.cancel().catch(() => {});
+    signal.removeEventListener("abort", cancel);
+    if (!complete) cancel();
     reader.releaseLock();
   }
   const text = Buffer.concat(chunks, size).toString("utf8");
-  try { return JSON.parse(text); } catch (cause) {
-    fail("FILE_WORKER_PROTOCOL_INVALID", "File worker JSON is invalid.", { status: 502, cause });
+  try { return JSON.parse(text); } catch {
+    fail("FILE_WORKER_PROTOCOL_INVALID", "File worker JSON is invalid.", { status: 502 });
   }
 }
 
-async function workerError(response, signal) {
-  const value = await readJson(response, signal).catch(() => null);
-  return String(value?.error?.code || "INTERNAL_ERROR");
+async function workerError(response, abort) {
+  try {
+    const code = await readDocumentWorkerErrorCode(response, abort.signal);
+    abort.throwIfAborted();
+    return code;
+  } catch (error) {
+    abort.throwIfAborted();
+    if (error instanceof IntegrationDocumentWorkerError) {
+      fail("FILE_WORKER_PROTOCOL_INVALID", "File worker error response is invalid.", { status: 502 });
+    }
+    fail("ANALYSIS_FILE_WORKER_UNAVAILABLE", "File worker error response could not be read.", { status: 503 });
+  }
 }
 
 function translate(code, status) {
@@ -332,9 +353,9 @@ function createClient(optionsValue, { testOnly }) {
       schemaVersion: ACQUIRED_PAPER_SCHEMA_VERSIONS.readinessRequest,
     }, { signal: options.signal });
     try {
-      if (call.response.status !== 200) throw translate(await workerError(call.response, call.abort.signal), call.response.status);
+      if (call.response.status !== 200) throw translate(await workerError(call.response, call.abort), call.response.status);
       const keys = ["schemaVersion", "ready", "creationEnabled", "authorityEpoch", "protocols", "limits", "storage", "digest"];
-      const value = exact(await readJson(call.response, call.abort.signal), keys, keys, "paper capabilities");
+      const value = exact(await readJson(call.response, call.abort), keys, keys, "paper capabilities");
       const { digest, ...unsigned } = value;
       if (value.schemaVersion !== ACQUIRED_PAPER_SCHEMA_VERSIONS.readinessResponse || value.ready !== true ||
           typeof value.creationEnabled !== "boolean" || !Number.isSafeInteger(value.authorityEpoch) || value.authorityEpoch < 1 ||
@@ -357,9 +378,9 @@ function createClient(optionsValue, { testOnly }) {
     const request = validateAcquiredPaperIssueRequest(requestInput);
     const call = await post(ACQUIRED_PAPER_ROUTES.issue, request, { signal: options.signal });
     try {
-      if (call.response.status !== 200) throw translate(await workerError(call.response, call.abort.signal), call.response.status);
+      if (call.response.status !== 200) throw translate(await workerError(call.response, call.abort), call.response.status);
       const keys = ["schemaVersion", "issuanceId", "requestId", "authorityEpoch", "authorityToken", "contentDigest", "digest"];
-      const value = exact(await readJson(call.response, call.abort.signal), keys, keys, "paper issue response");
+      const value = exact(await readJson(call.response, call.abort), keys, keys, "paper issue response");
       const { digest, ...unsigned } = value;
       if (value.schemaVersion !== ACQUIRED_PAPER_SCHEMA_VERSIONS.issueResponse || value.issuanceId !== request.issuanceId ||
           value.authorityEpoch !== request.authorityEpoch || !FILE_WORKER_PATTERNS.requestId.test(value.requestId) ||
@@ -390,9 +411,9 @@ function createClient(optionsValue, { testOnly }) {
         if (options.signal?.aborted) fail("ANALYSIS_CANCELLED", "Paper import was cancelled.", { status: 499, cause });
         fail("ANALYSIS_FILE_WORKER_UNAVAILABLE", "Paper import response is unavailable; reconcile the same request.", { status: 503, cause });
       }
-      if (response.status !== 200) throw translate(await workerError(response, abort.signal), response.status);
+      if (response.status !== 200) throw translate(await workerError(response, abort), response.status);
       const keys = ["schemaVersion", "requestId", "receipt", "artifacts"];
-      const value = exact(await readJson(response, abort.signal), keys, keys, "paper import response");
+      const value = exact(await readJson(response, abort), keys, keys, "paper import response");
       const receipt = validateAcquiredPaperReceipt(value.receipt);
       const artifacts = validateAcquiredPaperArtifacts(value.artifacts);
       const scopeDigests = fileWorkerScopeDigests(request.scope);
@@ -459,8 +480,8 @@ function createClient(optionsValue, { testOnly }) {
         schemaVersion: FILE_WORKER_SCHEMA_VERSIONS.readinessRequest,
       }, { signal: options.signal });
       try {
-        if (call.response.status !== 200) throw translate(await workerError(call.response, call.abort.signal), call.response.status);
-        const capabilities = validateCapabilities(await readJson(call.response, call.abort.signal));
+        if (call.response.status !== 200) throw translate(await workerError(call.response, call.abort), call.response.status);
+        const capabilities = validateCapabilities(await readJson(call.response, call.abort));
         const unsigned = {
           schemaVersion: INTEGRATION_FILE_WORKER_ACTIVATION_SCHEMA_VERSION,
           owner: "aginti",
@@ -528,8 +549,8 @@ function createClient(optionsValue, { testOnly }) {
     const issueCall = await post(FILE_WORKER_ROUTES.issue, issueRequest, { signal: options.signal });
     let issued;
     try {
-      if (issueCall.response.status !== 200) throw translate(await workerError(issueCall.response, issueCall.abort.signal), issueCall.response.status);
-      const value = exact(await readJson(issueCall.response, issueCall.abort.signal), [
+      if (issueCall.response.status !== 200) throw translate(await workerError(issueCall.response, issueCall.abort), issueCall.response.status);
+      const value = exact(await readJson(issueCall.response, issueCall.abort), [
         "schemaVersion", "issuanceId", "requestId", "authorityEpoch", "authorityToken", "contentDigest", "digest",
       ], ["schemaVersion", "issuanceId", "requestId", "authorityEpoch", "authorityToken", "contentDigest", "digest"], "file issue response");
       const { digest, ...unsigned } = value;
@@ -559,8 +580,8 @@ function createClient(optionsValue, { testOnly }) {
     }
     const call = await post(FILE_WORKER_ROUTES.publish, request, { signal: options.signal });
     try {
-      if (call.response.status !== 200) throw translate(await workerError(call.response, call.abort.signal), call.response.status);
-      const value = exact(await readJson(call.response, call.abort.signal), ["schemaVersion", "requestId", "receipt", "artifacts"], [
+      if (call.response.status !== 200) throw translate(await workerError(call.response, call.abort), call.response.status);
+      const value = exact(await readJson(call.response, call.abort), ["schemaVersion", "requestId", "receipt", "artifacts"], [
         "schemaVersion", "requestId", "receipt", "artifacts",
       ], "file publish response");
       if (value.schemaVersion !== FILE_WORKER_SCHEMA_VERSIONS.publishResponse || value.requestId !== request.requestId) {
@@ -659,8 +680,8 @@ function createClient(optionsValue, { testOnly }) {
     });
     const call = await post(FILE_WORKER_ROUTES.commit, request, { signal: options.signal });
     try {
-      if (call.response.status !== 200) throw translate(await workerError(call.response, call.abort.signal), call.response.status);
-      const response = exact(await readJson(call.response, call.abort.signal), [
+      if (call.response.status !== 200) throw translate(await workerError(call.response, call.abort), call.response.status);
+      const response = exact(await readJson(call.response, call.abort), [
         "schemaVersion", "requestId", "receiptDigest", "status", "manifestDigest", "committedAt", "digest",
       ], ["schemaVersion", "requestId", "receiptDigest", "status", "manifestDigest", "committedAt", "digest"], "file commit response");
       const { digest, ...unsigned } = response;
@@ -701,15 +722,14 @@ function createClient(optionsValue, { testOnly }) {
     });
     const call = await post(FILE_WORKER_ROUTES.content, request, { signal: options.signal, accept: `${presentation.mime}, application/json` });
     const response = call.response;
-    if ([404, 410, 416].includes(response.status)) {
-      const workerCode = await workerError(response, call.abort.signal);
-      call.abort.cleanup();
-      return Object.freeze({ status: response.status, workerCode });
-    }
     if (response.status !== (request.range === undefined ? 200 : 206)) {
-      const error = translate(await workerError(response, call.abort.signal), response.status);
-      call.abort.cleanup();
-      throw error;
+      try {
+        const workerCode = await workerError(response, call.abort);
+        if ([404, 410, 416].includes(response.status)) {
+          return Object.freeze({ status: response.status, workerCode });
+        }
+        throw translate(workerCode, response.status);
+      } finally { call.abort.cleanup(); }
     }
     const selectedBytes = Number(response.headers.get(request.metadataOnly ? "x-artifact-content-length" : "content-length"));
     let start = 0;
@@ -767,8 +787,8 @@ function createClient(optionsValue, { testOnly }) {
     });
     const call = await post(FILE_WORKER_ROUTES.delete, request, { signal: options.signal });
     try {
-      if (call.response.status !== 200) throw translate(await workerError(call.response, call.abort.signal), call.response.status);
-      const response = exact(await readJson(call.response, call.abort.signal), [
+      if (call.response.status !== 200) throw translate(await workerError(call.response, call.abort), call.response.status);
+      const response = exact(await readJson(call.response, call.abort), [
         "schemaVersion", "deletionId", "phase", "status", "manifestDigest", "tombstoneDigest", "completedAt", "digest",
       ], ["schemaVersion", "deletionId", "phase", "status", "manifestDigest", "tombstoneDigest", "completedAt", "digest"], "file delete response");
       const { digest, ...unsigned } = response;

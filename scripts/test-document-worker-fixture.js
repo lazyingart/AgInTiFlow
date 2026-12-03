@@ -15,6 +15,7 @@ import {
 } from "../src/integration-document-worker-client.js";
 import { canonicalJson, contractDigest } from "../src/integration-policy.js";
 import {
+  DOCUMENT_WORKER_ERROR_STATUS,
   digestDocumentWorkerCompileContent,
   digestDocumentWorkerCompileOperation,
 } from "../src/integration-document-worker-contract.js";
@@ -45,7 +46,7 @@ function jsonResponse(status, value) {
   return new Response(bytes, { status, headers: jsonHeaders(bytes) });
 }
 
-function errorResponse(status, code, extraHeaders = {}) {
+export function errorResponse(status, code, extraHeaders = {}) {
   const bytes = Buffer.from(`${JSON.stringify({ error: { code } })}\n`, "utf8");
   return new Response(bytes, { status, headers: { ...jsonHeaders(bytes), ...extraHeaders } });
 }
@@ -285,14 +286,11 @@ export function createDocumentWorkerFixture(options = {}) {
       if (failNextCommitCode) {
         const code = failNextCommitCode;
         failNextCommitCode = null;
-        const status = code === "IDEMPOTENCY_CONFLICT" ? 409
-          : code === "UNAUTHORIZED" ? 401
-            : code === "INTERNAL_ERROR" ? 500
-              : 503;
-        return errorResponse(status, code);
+        return errorResponse(DOCUMENT_WORKER_ERROR_STATUS[code] ?? 503, code);
       }
       const group = staged.get(request.receiptDigest) || committed.get(request.receiptDigest)?.group;
       if (!group) return errorResponse(404, "NOT_FOUND");
+      if (group.artifacts.every(({ ref }) => tombstoned.has(ref))) return errorResponse(410, "ARTIFACT_CONTENT_GONE");
       const manifestDigest = contractDigest({
         schemaVersion: "aginti-document-worker-artifact-manifest-v1",
         objects: request.objects,

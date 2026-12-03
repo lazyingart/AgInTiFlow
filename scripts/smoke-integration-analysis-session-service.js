@@ -1646,21 +1646,18 @@ async function optionalDocumentCommitRecoveryErrorPreservesState(temporaryRoot) 
       setup(worker) {
         worker.failNextCommit("UNAUTHORIZED");
       },
-      expectedCode: "ANALYSIS_STARTUP_RECOVERY_INCOMPLETE",
     }),
     Object.freeze({
       name: "internal-error",
       setup(worker) {
         worker.failNextCommit("INTERNAL_ERROR");
       },
-      expectedCode: "ANALYSIS_STARTUP_RECOVERY_INCOMPLETE",
     }),
     Object.freeze({
       name: "malformed-response",
       setup(worker) {
         worker.malformNextCommitResponse();
       },
-      expectedCode: "ANALYSIS_STARTUP_RECOVERY_INCOMPLETE",
     }),
     Object.freeze({
       name: "aborted-timeout",
@@ -1682,10 +1679,16 @@ async function optionalDocumentCommitRecoveryErrorPreservesState(temporaryRoot) 
       documentWorkerEnabled: true,
     });
     try {
-      await expectCode(
-        service.recoverBeforeListen({ timeoutMs: scenario.timeoutMs ?? 5_000 }),
-        scenario.expectedCode
-      );
+      const recovery = service.recoverBeforeListen({ timeoutMs: scenario.timeoutMs ?? 5_000 });
+      if (scenario.expectedCode) {
+        await expectCode(recovery, scenario.expectedCode);
+      } else {
+        const proof = await recovery;
+        assert.equal(proof.nonterminalRunsObserved, 1);
+        assert.equal(proof.nonterminalRunsRecovered, 0);
+        assert.equal(proof.nonterminalRunsRemaining, 1);
+        assert.equal(proof.deferredOptionalDocumentRuns, 1);
+      }
       assert.deepEqual(await fs.readFile(pending.stateFile), pending.bytes, `${scenario.name} recovery mutated state`);
     } finally {
       await service.close({ mode: "abort" }).catch(() => {});
