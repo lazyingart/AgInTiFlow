@@ -95,6 +95,7 @@ const SLASH_COMMANDS = [
   "/status",
   "/login",
   "/auth",
+  "/api",
   "/instructions",
   "/memory",
   "/auxiliary",
@@ -1107,6 +1108,7 @@ function printHelp() {
       `  ${command("/auth [deepseek|openai|openrouter|qwen|venice|grsai]", "Alias for /login.", "helpLogin")}`,
       `  ${command("/instructions", "Show AGINTI.md project instructions status.", "helpInstructions")}`,
       `  ${command("/memory", "Alias for /instructions.", "helpInstructions")}`,
+      "  /api [codex|claude]   Open a personal API text chat.",
       `  ${command("/models", "Show route/main/spare/wrapper/auxiliary model roles.", "helpModels")}`,
       `  ${command("/venice [off|model]", "Pick Venice route/main models, or restore LocalLLM defaults.", "helpVenice")}`,
       `  ${command("/route [mode|provider/model]", "Open route selector, or set routing/fast route model.", "helpRoute")}`,
@@ -3779,6 +3781,15 @@ async function handleCommand(line, state, packageDir) {
     state.language = nextLanguage;
     setCliLanguage(nextLanguage);
     printSystemLine(tr("languageSet", { language: nextLanguage, label: languageLabel(nextLanguage) }));
+    return true;
+  }
+  if (command === "api") {
+    try {
+      const { personalApiCommand } = await import("./personal-api-cli.js");
+      await personalApiCommand(rest);
+    } catch (error) {
+      printSystemLine(error.message);
+    }
     return true;
   }
   if (command === "login" || command === "auth") {

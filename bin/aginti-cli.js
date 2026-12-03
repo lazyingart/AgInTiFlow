@@ -12,6 +12,10 @@ try {
   if (["--version", "version", "-v"].includes(argv[0])) {
     const packageJson = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
     console.log(packageJson.version);
+  } else if (argv[0] === "api") {
+    import("../src/personal-api-cli.js")
+      .then(({ personalApiCommand }) => personalApiCommand(argv.slice(1)))
+      .catch(error => fail(error.message));
   } else if (argv[0] === "defaults") {
     // Settings need neither the Agent runtime nor third-party dependencies.
     import("../src/cli-provider-defaults.js")
