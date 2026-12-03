@@ -392,6 +392,39 @@ function createClient(optionsValue, { testOnly }) {
     } finally { call.abort.cleanup(); }
   }
 
+  function publicPaperArtifact(artifact, receipt) {
+    return sanitizeIntegrationArtifact({
+      id: `art_${contractDigest({ schemaVersion: "aginti-acquired-paper-public-artifact-v1", receiptDigest: receipt.digest, ref: artifact.ref })}`,
+      title: artifact.filename, kind: "file",
+      spec: { schemaVersion: AGENT_WORKER_SCHEMA_VERSION, filename: artifact.filename, mime: artifact.mime, bytes: artifact.bytes, sha256: artifact.sha256 },
+    });
+  }
+
+  async function readCommittedPaper(scopeValue, selection, stored, options = {}) {
+    const scope = normalizeScope(scopeValue);
+    const receipt = validateAcquiredPaperReceipt(stored.receipt);
+    const [artifact] = validateAcquiredPaperArtifacts([stored.object]);
+    const digests = fileWorkerScopeDigests(scope);
+    if (Object.keys(digests).some(key => receipt[key] !== digests[key]) ||
+        receipt.artifactsDigest !== acquiredPaperArtifactsDigest([artifact]) || receipt.totalBytes !== artifact.bytes ||
+        artifact.filename !== selection.filename || receipt.source.sourceId !== selection.sourceId ||
+        receipt.source.sourceUrl !== selection.pdfUrl || receipt.source.doi !== selection.doi ||
+        receipt.source.version !== selection.version) {
+      fail("ANALYSIS_PAPER_AUTHORITY_INVALID", "Committed paper does not match its selection and scope.", { status: 409 });
+    }
+    // The worker hashes the committed inode even for a metadata-only read.
+    const observed = await content(scope, { ref: artifact.ref, receiptDigest: receipt.digest,
+      filename: artifact.filename, mime: artifact.mime, bytes: artifact.bytes, sha256: artifact.sha256,
+      profile: "acquired-paper-v1", metadataOnly: true }, options);
+    if (observed.status !== 200) {
+      if (observed.status === 410 && observed.workerCode === "ARTIFACT_CONTENT_GONE") {
+        fail("ARTIFACT_CONTENT_GONE", "Committed paper is no longer available.", { status: 410 });
+      }
+      fail("ANALYSIS_FILE_WORKER_UNAVAILABLE", "Committed paper content could not be verified.", { status: 503 });
+    }
+    return publicPaperArtifact(artifact, receipt);
+  }
+
   async function importPaper(requestInput, bytes, optionsValue = {}) {
     const options = exact(optionsValue, ["signal"], [], "paper import options", { code: "FILE_WORKER_INVALID", status: 400 });
     const request = validateAcquiredPaperImportRequest(requestInput);
@@ -427,11 +460,7 @@ function createClient(optionsValue, { testOnly }) {
         fail("FILE_WORKER_PROTOCOL_INVALID", "Paper import receipt binding is invalid.", { status: 502 });
       }
       const publicArtifacts = artifacts.map(artifact => {
-        const result = sanitizeIntegrationArtifact({
-          id: `art_${contractDigest({ schemaVersion: "aginti-acquired-paper-public-artifact-v1", receiptDigest: receipt.digest, ref: artifact.ref })}`,
-          title: artifact.filename, kind: "file",
-          spec: { schemaVersion: AGENT_WORKER_SCHEMA_VERSION, filename: artifact.filename, mime: artifact.mime, bytes: artifact.bytes, sha256: artifact.sha256 },
-        });
+        const result = publicPaperArtifact(artifact, receipt);
         FILE_METADATA.set(result, Object.freeze({ profile: "acquired-paper-v1", workerRef: artifact.ref, index: artifact.index, receipt, scope: request.scope }));
         return result;
       });
@@ -823,6 +852,7 @@ function createClient(optionsValue, { testOnly }) {
     paperReadiness,
     issuePaper,
     importPaper,
+    readCommittedPaper,
     commitArtifacts,
     content,
     deleteObjects,

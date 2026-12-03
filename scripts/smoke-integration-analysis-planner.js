@@ -6021,6 +6021,12 @@ async function sourcePaperRoutingUsesActualSessionAndFileWorker() {
     { prompt: "Find the source paper and send its PDF.", files: 0, invalidPdf: true, failure: "ANALYSIS_PAPER_DOWNLOAD_FAILED" },
     { prompt: "Find the source paper and send its PDF.", files: 1, prior: true },
     { prompt: "Find the source paper and send its PDF.", files: 1, restart: true },
+    { prompt: "Find the source paper and send its PDF.", files: 1, restart: true, afterCommit: true },
+    { prompt: "Find the source paper and send its PDF.", files: 1, prior: true, restart: true, afterCommit: true },
+    { prompt: "Find the source paper and send its PDF. Also create notes.txt containing notes.", files: 1,
+      restart: true, afterCommit: true, additionalOutputs: true, failure: "ANALYSIS_PAPER_DOWNLOAD_FAILED" },
+    { prompt: "Find the source paper and send its PDF. Also run Python to calculate 2+2.", files: 1,
+      restart: true, afterCommit: true, failure: "ANALYSIS_PAPER_DOWNLOAD_FAILED" },
     { prompt: "論文を探して、そのPDFを送ってください。", files: 1, restart: true },
     { prompt: "Find the source paper and send its PDF.", files: 1, prior: true, restart: true },
     { prompt: "Find the source paper and send its PDF. Also create notes.txt containing notes.", files: 2, additionalOutputs: true, restart: true },
@@ -6029,7 +6035,17 @@ async function sourcePaperRoutingUsesActualSessionAndFileWorker() {
     try {
       const worker = await createPaperHttpWorker({ after(fn) { cleanup.push(fn); } }, { paperImport: !scenario.disabled });
       const fileWorkerClient = worker.client();
-      const { downloader, downloads } = paperDownloadFixture(scenario.invalidPdf ? { body: () => Buffer.from("not a PDF") } : {});
+      let restoring = false;
+      let blockedOriginReads = 0;
+      const { downloader, downloads } = paperDownloadFixture({
+        ...(scenario.invalidPdf ? { body: () => Buffer.from("not a PDF") } : {}),
+        beforeLookup() {
+          if (restoring && scenario.afterCommit) {
+            blockedOriginReads += 1;
+            throw new Error("fixture paper origin is offline after commit");
+          }
+        },
+      });
       const paperAcquisitionClient = createTestOnlyIntegrationPaperAcquisitionClient({ downloader, fileWorkerClient });
       let activating = true;
       const groundedSearchClient = createTestOnlyIntegrationGroundedSearchClient({
@@ -6088,14 +6104,23 @@ async function sourcePaperRoutingUsesActualSessionAndFileWorker() {
       const analysisRunner = !scenario.restart ? model.planner : {
         attestation: model.planner.attestation,
         run(runScope, input, options) {
+          async function captureCheckpoint() {
+            if (copiedCheckpoint) return;
+            copiedCheckpoint = true;
+            await fs.cp(stateRoot, recoveryRoot, { recursive: true,
+              filter: source => path.basename(source) !== ".analysis-session-owner.lock" });
+            throw new Error("fixture captured interrupted paper");
+          }
           return model.planner.run(runScope, input, { ...options,
             onPaperCheckpoint: async value => {
               await options.onPaperCheckpoint(value);
-              if (copiedCheckpoint) return;
-              copiedCheckpoint = true;
-              await fs.cp(stateRoot, recoveryRoot, { recursive: true,
-                filter: source => path.basename(source) !== ".analysis-session-owner.lock" });
-              throw new Error("fixture captures durable pre-download state for actual planner replay");
+              if (!scenario.afterCommit) await captureCheckpoint();
+            },
+            onProgress: async progress => {
+              await options.onProgress(progress);
+              if (scenario.afterCommit && progress.toolName === "acquire_source_pdf" && progress.executionState === "succeeded") {
+                await captureCheckpoint();
+              }
             } });
         },
       };
@@ -6122,6 +6147,7 @@ async function sourcePaperRoutingUsesActualSessionAndFileWorker() {
         assert.equal(copiedCheckpoint, true);
         await service.close({ mode: "wait" });
         stateRoot = recoveryRoot;
+        restoring = true;
         service = openService();
         const proof = await service.recoverBeforeListen();
         assert.equal(proof.rescheduledPaperRuns, 1);
@@ -6133,6 +6159,21 @@ async function sourcePaperRoutingUsesActualSessionAndFileWorker() {
       const artifacts = (await service.listArtifacts({ runId: started.run.id }, owner)).artifacts;
       assert.equal(artifacts.filter(item => item.kind === "file").length, scenario.files, JSON.stringify({ scenario, result }));
       assert.equal(downloads.length, scenario.files > 0 || scenario.invalidPdf ? 1 : 0);
+      if (scenario.afterCommit) {
+        assert.equal(blockedOriginReads, scenario.failure ? 1 : 0);
+        const dirs = await fs.readdir(path.join(stateRoot, "scopes"));
+        const filename = path.join(stateRoot, "scopes", dirs[0], "state.json");
+        const beforeRestart = await fs.readFile(filename, "utf8");
+        const { state } = JSON.parse(beforeRestart);
+        const run = state.runs.find(candidate => candidate.id === started.run.id);
+        assert.equal(run.events.filter(e => e.type === "artifact.created" && e.payload.artifact.kind === "file").length, 1);
+        assert.equal(state.threads[0].messages.filter(m => m.role === "assistant" && m.runId === run.id).length, scenario.failure ? 0 : 1);
+        assert.equal(state.documentCommitIntents.length, 1);
+        await service.close({ mode: "wait" });
+        service = openService();
+        assert.equal((await service.recoverBeforeListen()).nonterminalRunsObserved, 0);
+        assert.equal(await fs.readFile(filename, "utf8"), beforeRestart);
+      }
       assert.equal(selectionCalls, scenario.ordinary ? 0 : scenario.prior ? 2 : 1);
       if (scenario.files > 0 && !scenario.prior && !scenario.execution) assert.equal(ordinaryCalls, 0, JSON.stringify({ scenario, ordinaryLabels }));
       if (scenario.execution) assert(model.rpcCalls.some(call => call.pathname === EXECUTION_WORKER_RPC_PATHS.jobsStart));
