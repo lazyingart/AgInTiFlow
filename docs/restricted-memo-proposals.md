@@ -20,3 +20,24 @@ The response has `reply` and `changes`. An empty change list can carry a clarifi
 An accepted append fits two independent 16 KiB limits in UTF-8 JSON. One covers the returned proposal, including its reply. The other covers the next search page, `{ matches: [memo], hasMore: false }`, assuming the host preserves all fields, assigns the new item a fresh canonical 36-character UUID, and increments the revision by exactly one. Both limits include JSON escaping and punctuation. A page of exactly 16,384 bytes fits. A memo at `Number.MAX_SAFE_INTEGER` can still be read for clarification, but cannot receive an append. The proposal carries the original revision and a null item ID until the host commits it. If the host changes other fields, it must check the size of the resulting page.
 
 For Linux process-isolation qualification, run `bash scripts/qualify-restricted-memo-service.sh` from the installed package with Node 22, bubblewrap and user namespaces available. This uses fictional accounts, a mock provider and a private network namespace. A production host separately configures its worker, provider access and spending limits.
+
+## Append to an attached checklist
+
+When the user attaches a particular checklist, resolve that attachment under the signed-in account and check its revision. The attached-memo service can turn a request such as “Paper plates—sorry, blue cups. Keep the rest” into a proposal in one provider call. It gives the provider the title and the user's request. The checklist body, tags, IDs, revision and existing items stay with the host unless the user includes them in their request.
+
+```js
+import { createRestrictedAttachedMemoService } from "@lazyingart/agintiflow/restricted-application/memo-proposal";
+
+// Construct once per worker. Supply the trusted, text-only provider explicitly.
+const service = createRestrictedAttachedMemoService({ provider, timeoutMs: 10_000 });
+const proposal = await service.run({ text }, {
+  selectedMemoId: attachment.id,
+  selectedMemoRevision: attachment.revision,
+  memo: authorizedMemoSnapshot,
+  signal,
+});
+```
+
+Supply the complete snapshot using the same fields as a search result above. Both selection fields come from the authenticated attachment. A stale revision, different ID, malformed row or full checklist fails validation before provider dispatch. This profile exposes zero tools and accepts a clarification or one quoted item for an open checklist. Requests that need research or inspection of other notes belong on the app's ordinary route.
+
+The returned `changes` use the same revision-bound proposal and byte limits as search. Before applying a change, the app obtains confirmation and checks ownership, consent and the original revision in its write transaction. Show a saved status only after that transaction succeeds. Reopening the note then uses the app-issued item ID and new revision.

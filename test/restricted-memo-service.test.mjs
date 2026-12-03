@@ -5,7 +5,8 @@ import fs from "node:fs";
 import os from "node:os";
 import net from "node:net";
 import { spawnSync } from "node:child_process";
-import { createRestrictedMemoService, MEMO_PROPOSAL_PROTOCOL } from "@lazyingart/agintiflow/restricted-application/memo-proposal";
+import { ATTACHED_MEMO_PROPOSAL_PROTOCOL, createRestrictedAttachedMemoService,
+  createRestrictedMemoService, MEMO_PROPOSAL_PROTOCOL } from "@lazyingart/agintiflow/restricted-application/memo-proposal";
 
 const id = "11111111-1111-4111-8111-111111111111";
 const itemId = "22222222-2222-4222-8222-222222222222";
@@ -27,6 +28,90 @@ const make = (complete, extra) => createRestrictedMemoService({ provider: { comp
 const host = (memoSearch = () => page()) => ({ selectedMemoId: id, memoSearch });
 const code = expected => error => error?.code === expected;
 const gate = () => Promise.withResolvers();
+
+const attachedHost = (memo = fixture()) => ({ selectedMemoId: memo.id, selectedMemoRevision: memo.revision, memo });
+const attached = (complete, extra) => createRestrictedAttachedMemoService({ provider: { complete, supportsImages: false }, ...extra });
+const attachedAppend = (appendText = "blue cups") => ({ type: "final", value: {
+  reply: "Proposed addition for review.", changes: [{ appendText }],
+} });
+
+test("explicit attachment uses one text turn and discloses only the selected title and request", async () => {
+  const h = attachedHost(), original = structuredClone(h.memo);
+  const p = { text: "For the selected checklist, paper plates—sorry, blue cups. Leave the rest." };
+  let count = 0;
+  const service = attached(request => {
+    count++;
+    assert.deepEqual(request.tools, []);
+    assert.deepEqual(JSON.parse(request.messages[1].content[0].text), { selectedTitle: original.title, request: p.text });
+    for (const privateField of [original.id, original.content, itemId, original.items[0].text, original.tags[0], original.due_at]) {
+      assert.ok(!JSON.stringify(request).includes(privateField));
+    }
+    h.memo.content = "concurrent edit";
+    h.memo.revision++;
+    return attachedAppend();
+  });
+  assert.equal(service.schemaVersion, ATTACHED_MEMO_PROPOSAL_PROTOCOL);
+  const result = await service.run(p, h);
+  assert.equal(count, 1);
+  assert.deepEqual(structuredClone(result.changes), [{ ...original, items: [...original.items,
+    { id: null, text: "blue cups", completed: false }] }]);
+  assert.ok(Object.isFrozen(result.changes[0].items));
+});
+
+test("unverified, stale, malformed or non-appendable attachment refuses before provider access", async () => {
+  let calls = 0, getters = 0;
+  const service = attached(() => { calls++; return attachedAppend(); });
+  const h = attachedHost();
+  const accessor = { ...h.memo };
+  Object.defineProperty(accessor, "title", { enumerable: true, get() { getters++; } });
+  for (const invalid of [
+    { ...h, memoSearch() {} }, { ...h, selectedMemoId: itemId }, { ...h, selectedMemoRevision: 7 },
+    { memo: h.memo }, { ...h, memo: accessor }, attachedHost({ ...h.memo, status: "done" }),
+    attachedHost({ ...h.memo, revision: Number.MAX_SAFE_INTEGER }), attachedHost({ ...h.memo, unrelated: true }),
+    attachedHost({ ...h.memo, items: [h.memo.items[0], h.memo.items[0]] }),
+  ]) await assert.rejects(service.run(prompt, invalid));
+  await assert.rejects(service.run({ ...prompt, memo: h.memo }, h), code("INVALID_CONTRACT"));
+  await assert.rejects(service.run(prompt, { ...h, signal: AbortSignal.abort() }), code("CANCELLED"));
+  assert.deepEqual([calls, getters], [0, 0]);
+});
+
+test("attached proposal cannot search, inject a target or change existing items", async () => {
+  const h = attachedHost(), before = structuredClone(h);
+  const wrong = attachedAppend();
+  wrong.value.changes[0].id = itemId;
+  for (const frame of [read(), wrong, attachedAppend("not requested"), attachedAppend("Blanket")]) {
+    let calls = 0;
+    await assert.rejects(attached(() => { calls++; return frame; }).run({ text: "Leave Blanket, add blue cups." }, h));
+    assert.equal(calls, 1);
+  }
+  const result = await attached(() => clarify).run({ text: "The other one, I think?" }, h);
+  assert.deepEqual(structuredClone(result), clarify.value);
+  assert.deepEqual(h, before);
+});
+
+test("concurrent attachment turns keep independent frozen snapshots and retain slots for cancelled work", { timeout: 2500 }, async () => {
+  const entered = gate(), finish = gate();
+  let calls = 0;
+  const service = attached(async () => {
+    if (++calls === 2) entered.resolve();
+    await finish.promise;
+    return attachedAppend();
+  });
+  const controller = new AbortController();
+  const a = attachedHost(), b = attachedHost({ ...fixture(), title: "Other account", revision: 41 });
+  const cancelled = service.run(prompt, { ...a, signal: controller.signal });
+  const completed = service.run(prompt, b);
+  try {
+    await entered.promise;
+    controller.abort();
+    await assert.rejects(cancelled, code("CANCELLED"));
+    await assert.rejects(service.run(prompt, a), code("BUSY"));
+  } finally { finish.resolve(); }
+  const result = await completed;
+  assert.equal(result.changes[0].title, "Other account");
+  assert.equal(result.changes[0].revision, 41);
+  assert.equal(calls, 2);
+});
 
 if (process.env.AGINTI_MEMO_ISOLATED_TEST === "1") {
   test("qualification process has no external interface, host file access, writable store or subprocess authority", async () => {
@@ -336,5 +421,26 @@ test("the final proposal has its own exact byte limit when the next read fits", 
     if (extraBytes) await assert.rejects(pending, code("PROPOSAL_REVIEW_FAILED"));
     else assert.equal(encodedBytes(await pending), readLimit);
     assert.deepEqual([calls, searches], [2, 1]);
+  }
+});
+
+test("attached checklist enforces the canonical next-read limit before returning a proposal", async () => {
+  for (const extraBytes of [0, 1]) {
+    const { memo, saved } = memoAtReadBoundary(extraBytes);
+    const before = structuredClone(memo);
+    let calls = 0;
+    const service = attached(() => { calls++; return attachedAppend(quotedItem); });
+    const pending = service.run({ text: "Add " + quotedItem }, attachedHost(memo));
+    if (extraBytes) {
+      await assert.rejects(pending, code("PROPOSAL_REVIEW_FAILED"));
+    } else {
+      const result = await pending;
+      const change = result.changes[0];
+      assert.equal(change.items.at(-1).id, null);
+      assert.equal(change.revision, memo.revision);
+      assert.equal(encodedBytes(page(saved)), readLimit);
+    }
+    assert.equal(calls, 1);
+    assert.deepEqual(memo, before);
   }
 });
