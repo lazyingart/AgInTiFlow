@@ -444,3 +444,29 @@ test("attached checklist enforces the canonical next-read limit before returning
     assert.deepEqual(memo, before);
   }
 });
+
+test("a checklist append preserves the exact text through Unicode edge trimming by a host", async () => {
+  for (const c of ["\u001c", "\u001d", "\u001e", "\u001f", "\u0085", "\u00a0", "\ufeff"]) {
+    for (const item of [c, c + "Blanket", "Blanket" + c]) {
+      const p = { text: "Add " + item + " here." };
+      await assert.rejects(attached(() => attachedAppend(item)).run(p, attachedHost()), code("PROPOSAL_REVIEW_FAILED"));
+      await assert.rejects(make(r => r.tools.length ? read() : append({ appendText: item })).run(p, host()),
+        code("PROPOSAL_REVIEW_FAILED"));
+    }
+  }
+  const interior = "blue\u0085cups";
+  const result = await attached(() => attachedAppend(interior)).run({ text: "Add " + interior }, attachedHost());
+  assert.equal(result.changes[0].items.at(-1).text, interior);
+});
+
+test("reject noncanonical attached titles, tags, items and whitespace-only requests before dispatch", async () => {
+  let calls = 0;
+  const service = attached(() => { calls++; return clarify; });
+  const m = fixture();
+  for (const field of [{ title: "\u0085Picnic" }, { tags: ["choir\u001e"] },
+    { items: [{ ...m.items[0], text: "Blanket\u0085" }] }]) {
+    await assert.rejects(service.run(prompt, attachedHost({ ...m, ...field })), code("INVALID_CONTRACT"));
+  }
+  await assert.rejects(service.run({ text: " \u0085 " }, attachedHost()), code("INVALID_DATA"));
+  assert.equal(calls, 0);
+});

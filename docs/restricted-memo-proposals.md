@@ -41,3 +41,5 @@ const proposal = await service.run({ text }, {
 Supply the complete snapshot using the same fields as a search result above. Both selection fields come from the authenticated attachment. A stale revision, different ID, malformed row or full checklist fails validation before provider dispatch. This profile exposes zero tools and accepts a clarification or one quoted item for an open checklist. Requests that need research or inspection of other notes belong on the app's ordinary route.
 
 The returned `changes` use the same revision-bound proposal and byte limits as search. Before applying a change, the app obtains confirmation and checks ownership, consent and the original revision in its write transaction. Show a saved status only after that transaction succeeds. Reopening the note then uses the app-issued item ID and new revision.
+
+Titles, tags and checklist items must survive both JavaScript and Python edge trimming byte for byte. This includes the Unicode next-line character (U+0085) and ASCII separators U+001C through U+001F. Both proposal profiles preserve interior whitespace.

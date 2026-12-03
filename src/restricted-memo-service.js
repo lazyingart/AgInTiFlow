@@ -32,6 +32,11 @@ const proposal = object({
   reply: string(1200), changes: array(object({ id: uuid, revision, appendText: string(256) }), 1),
 });
 
+// Python str.strip also removes NEL and the four ASCII information separators.
+// Require field edges that survive both runtimes; preserve all interior text.
+const edgeWhitespace = /^[\s\u001c-\u001f\u0085]|[\s\u001c-\u001f\u0085]$/u;
+const hasText = value => /[^\s\u001c-\u001f\u0085]/u.test(value);
+
 function validDueDate(value) {
   if (value === null) return true;
   const match = /^(\d{4}-\d{2}-\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,6})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(value);
@@ -43,7 +48,7 @@ function validDueDate(value) {
 // Use only frozen reads admitted by the runner in this invocation. The model
 // cannot supply replacement content, completed flags, existing items or tags.
 function materialize(draft, reads, turn) {
-  if (!draft.reply.trim()) fail();
+  if (!hasText(draft.reply)) fail();
   if (!draft.changes.length) return jsonSnapshot({ reply: draft.reply, changes: [] });
   const edit = draft.changes[0];
   const page = reads.length === 1 && reads[0].name === "memo_search" && reads[0].value;
@@ -59,15 +64,15 @@ function assertAppendable(memo) {
       memo.revision === Number.MAX_SAFE_INTEGER) fail();
   const ids = new Set();
   for (const item of memo.items) {
-    if (!isUuid(item.id) || ids.has(item.id) || !item.text || item.text !== item.text.trim()) fail();
+    if (!isUuid(item.id) || ids.has(item.id) || edgeWhitespace.test(item.text)) fail();
     ids.add(item.id);
   }
-  if (memo.title !== memo.title.trim() || !validDueDate(memo.due_at) ||
-      new Set(memo.tags).size !== memo.tags.length || memo.tags.some(tag => tag !== tag.trim())) fail();
+  if (edgeWhitespace.test(memo.title) || !validDueDate(memo.due_at) ||
+      new Set(memo.tags).size !== memo.tags.length || memo.tags.some(tag => edgeWhitespace.test(tag))) fail();
 }
 
 function appendProposal(memo, prompt, appendText, reply) {
-  if (!appendText.trim() || appendText !== appendText.trim() || !prompt.includes(appendText) ||
+  if (edgeWhitespace.test(appendText) || !prompt.includes(appendText) ||
       memo.items.some(item => item.text === appendText)) fail();
   const item = { text: appendText, completed: false };
   // Every canonical item UUID has the same JSON size as the selected memo UUID.
@@ -111,7 +116,7 @@ export function createRestrictedMemoService(options) {
       name: "memo_search", description: "Search authorized memos by literal text. hasMore means ambiguous or incomplete.",
       readOnly: true, inputSchema: object({ query: string(128) }), outputSchema: searchResult,
       execute(args, context) {
-        if (!args.query.trim()) fail();
+        if (!hasText(args.query)) fail();
         const { memoSearch } = turns.getStore();
         return memoSearch(args, context);
       },
@@ -128,6 +133,7 @@ export function createRestrictedMemoService(options) {
 
   async function run(request, hostContext) {
     const prompt = text(dataFields(request, ["text"]).text, 4096);
+    if (!hasText(prompt)) fail("INVALID_DATA");
     const host = dataFields(hostContext, ["memoSearch", "selectedMemoId", "signal"], ["memoSearch"]);
     if (types.isProxy(host.memoSearch) || typeof host.memoSearch !== "function") fail();
     if (host.selectedMemoId != null && !isUuid(host.selectedMemoId)) fail();
@@ -173,7 +179,7 @@ export function createRestrictedAttachedMemoService(options) {
     proposalReview: {
       readOnly: true,
       evaluate(draft) {
-        if (!draft.reply.trim()) fail();
+        if (!hasText(draft.reply)) fail();
         const turn = turns.getStore();
         turn.result = draft.changes.length
           ? appendProposal(turn.memo, turn.prompt, draft.changes[0].appendText, draft.reply)
@@ -185,6 +191,7 @@ export function createRestrictedAttachedMemoService(options) {
 
   async function run(request, hostContext) {
     const prompt = text(dataFields(request, ["text"]).text, 4096);
+    if (!hasText(prompt)) fail("INVALID_DATA");
     const host = dataFields(hostContext, ["selectedMemoId", "selectedMemoRevision", "memo", "signal"],
       ["selectedMemoId", "selectedMemoRevision", "memo"]);
     const page = jsonSnapshot({ matches: [host.memo], hasMore: false }, { maxBytes: maxMemoResultBytes });
