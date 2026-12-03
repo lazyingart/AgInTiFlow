@@ -4,6 +4,7 @@ import { once } from "node:events";
 import fs from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import {
   createTestOnlyIntegrationAnalysisSessionService,
   serializeIntegrationAnalysisStateForPersistence,
@@ -205,11 +206,21 @@ test("startup shares the bounded queue, drains deferred owners, and honors queue
     assert.equal(opened.proof.nonterminalRunsRemaining, 20);
     for (let attempt = 0; running < 2 && attempt < 200; attempt += 1) await new Promise(resolve => setTimeout(resolve, 10));
     assert.equal(running, 2);
-    const files = (await fs.readdir(scopesRoot)).map(dir => path.join(scopesRoot, dir, "state.json"));
-    const states = await Promise.all(files.map(async file => JSON.parse(await fs.readFile(file, "utf8")).state));
-    const queued = states.find(state => state.runs[0].schedulingState === "queued");
-    assert(queued);
-    await service.cancelRun({ runId: queued.runs[0].id }, queued.scope);
+    // The first two admitted scopes hold the executors. The third is in the
+    // bounded recovery queue and has the same public running status as before.
+    const files = opened.proof.recoveryScopeDigests.map(dir => path.join(scopesRoot, dir, "state.json"));
+    const queued = JSON.parse(await fs.readFile(files[2], "utf8")).state;
+    const [waiting] = queued.runs;
+    assert.equal(waiting.schedulingState, "running");
+    assert.equal(waiting.paperPlannerCheckpoint.recoveryAttempts, 0);
+    const publicRun = (await service.getRunStatus({ runId: waiting.id }, queued.scope)).run;
+    assert.equal(publicRun.status, "running");
+    assert.equal(Object.hasOwn(publicRun, "schedulingState"), false);
+    const { thread } = await service.createThread({ title: "Admission at capacity" }, queued.scope);
+    await assert.rejects(service.startRun({ threadId: thread.id, input: { text: "Wait for a slot." } }, queued.scope),
+      { code: "ANALYSIS_QUEUE_SATURATED" });
+    const cancelled = await service.cancelRun({ runId: waiting.id }, queued.scope);
+    assert.equal(cancelled.run.status, "cancelled");
     release();
     await service.waitForIdle();
     assert.equal(peak, 2);
@@ -218,9 +229,8 @@ test("startup shares the bounded queue, drains deferred owners, and honors queue
     const final = await Promise.all(files.map(async file => JSON.parse(await fs.readFile(file, "utf8")).state.runs[0]));
     assert.equal(final.filter(run => run.status === "cancelled").length, 1);
     assert.equal(final.filter(run => run.status === "failed").length, 19);
-    assert.equal(queued.runs[0].paperPlannerCheckpoint.recoveryAttempts, 0);
     for (const run of final) {
-      assert.equal(run.paperPlannerCheckpoint.recoveryAttempts, run.id === queued.runs[0].id ? 0 : 1);
+      assert.equal(run.paperPlannerCheckpoint.recoveryAttempts, run.id === waiting.id ? 0 : 1);
     }
   } finally {
     release();
@@ -245,6 +255,10 @@ test("aborted and timed-out startup leave the same paper recoverable on the next
   const firstFile = path.join(stateRoot, "scopes", scopeDirs[0], "state.json");
   const readFirst = async () => JSON.parse(await fs.readFile(firstFile, "utf8")).state;
   const [original] = (await readFirst()).runs;
+  // The offline cross-version gate supplies an unpacked prior SDK.
+  const previousPackage = process.env.AGINTI_TEST_PAPER_PREVIOUS_PACKAGE;
+  const previousReader = previousPackage && await import(pathToFileURL(
+    path.resolve(previousPackage, "src/integration-analysis-session-service.js")));
   for (const outage of ["abort", "timeout"]) {
     const client = worker.client();
     const runner = paperRecoveryRunner(client);
@@ -265,11 +279,17 @@ test("aborted and timed-out startup leave the same paper recoverable on the next
       assert.equal(runner.resumed.length, 0);
       assert.equal(runner.downloads.length, 0);
     } finally { await service.close({ mode: "wait" }); }
-    const [reserved] = (await readFirst()).runs;
+    const state = await readFirst();
+    const [reserved] = state.runs;
     assert.equal(reserved.id, original.id);
     assert.equal(reserved.status, "running");
-    assert.equal(reserved.schedulingState, "queued");
+    assert.equal(reserved.schedulingState, "running");
     assert.deepEqual(reserved.paperPlannerCheckpoint, original.paperPlannerCheckpoint);
+    if (previousReader) {
+      const bytes = await fs.readFile(firstFile, "utf8");
+      const old = previousReader.parseIntegrationAnalysisStateMigrationSource(bytes, state.scope);
+      assert.deepEqual(old.state.runs[0], reserved);
+    }
   }
 
   // Also exercise an old native envelope in which both reservations were
@@ -278,6 +298,7 @@ test("aborted and timed-out startup leave the same paper recoverable on the next
   const legacyFile = path.join(legacyRoot, "scopes", scopeDirs[0], "state.json");
   await fs.mkdir(path.dirname(legacyFile), { recursive: true, mode: 0o700 });
   const legacy = await readFirst();
+  legacy.runs[0].schedulingState = "queued";
   legacy.runs[0].paperPlannerCheckpoint.recoveryAttempts = PAPER_RECOVERY_ATTEMPTS;
   await fs.writeFile(legacyFile, serializeIntegrationAnalysisStateForPersistence(legacy, legacy.scope, MODES.nativeV3),
     { mode: 0o600 });

@@ -5078,6 +5078,17 @@ function createService(options, { testOnly }) {
     const recoveredAt = timestamp();
     for (const run of state.runs) {
       if (TERMINAL_RUN_STATUSES.has(run.status) || activeRuns.has(run.id)) continue;
+      // Older writers charged every queue reservation. While still queued, the
+      // complete run ledger distinguishes the initial dispatch and actual resumes.
+      if (run.status === "running" && run.schedulingState === "queued" && run.paperPlannerCheckpoint !== undefined) {
+        const priorResumes = run.events.filter(event =>
+          event.type === "run.status" && event.payload.status === "running").length - 1;
+        if (run.paperPlannerCheckpoint.recoveryAttempts > priorResumes) {
+          run.paperPlannerCheckpoint = { ...run.paperPlannerCheckpoint, recoveryAttempts: priorResumes };
+        }
+        run.schedulingState = "running";
+        changed = true;
+      }
       const documentIntents = state.documentCommitIntents.filter((intent) => intent.runId === run.id);
       if (
         documentIntents.length > 0 &&
@@ -5095,16 +5106,6 @@ function createService(options, { testOnly }) {
         // Scoped polling will retry reconciliation.
         continue;
       }
-      // Older writers charged every queue reservation. While still queued, the
-      // complete run ledger distinguishes the initial dispatch and actual resumes.
-      if (run.status === "running" && run.schedulingState === "queued" && run.paperPlannerCheckpoint?.recoveryAttempts > 0) {
-        const priorResumes = run.events.filter(event =>
-          event.type === "run.status" && event.payload.status === "running").length - 1;
-        if (run.paperPlannerCheckpoint.recoveryAttempts > priorResumes) {
-          run.paperPlannerCheckpoint = { ...run.paperPlannerCheckpoint, recoveryAttempts: priorResumes };
-          changed = true;
-        }
-      }
       if (canRecoverPaper(run)) {
         const scopeKey = scopeDigest(state.scope);
         if (closed || drainMode === "abort" || !paperQueueHasSpace(scopeKey)) {
@@ -5118,11 +5119,11 @@ function createService(options, { testOnly }) {
         activeRuns.set(run.id, entry);
         runQueue.push(entry);
         scheduled.push(entry);
-        if (run.schedulingState !== "queued") {
-          run.schedulingState = "queued";
-          closeOpenTools(run, recoveredAt, "Paper download was interrupted and is queued to resume.");
-          changed = true;
-        }
+        // The scheduler owns this reservation. Keep the last actual execution
+        // phase on disk so a zero-attempt checkpoint remains readable on rollback.
+        const previousEventCount = run.events.length;
+        closeOpenTools(run, recoveredAt, "Paper download was interrupted and is queued to resume.");
+        if (run.events.length !== previousEventCount) changed = true;
         continue;
       }
       closeOpenTools(run, recoveredAt, "Analysis execution was interrupted.");
