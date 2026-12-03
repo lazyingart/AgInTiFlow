@@ -18,6 +18,7 @@ const isUuid = value => typeof value === "string" && value.length === 36 &&
   /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
 const revision = { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER };
 const maxItemsPerMemo = 32;
+const maxMemoResultBytes = 16 * 1024;
 const row = object({
   id: uuid, revision, title: string(200), content: string(4096, 0),
   kind: choice("note", "task", "event", "document", "table"),
@@ -48,7 +49,7 @@ function materialize(draft, reads, turn) {
   if (!page || page.hasMore || page.matches.length !== 1 || edit.id !== turn.selectedMemoId) fail();
   const memo = page.matches[0];
   if (memo.id !== edit.id || memo.revision !== edit.revision || memo.status !== "open" ||
-      memo.items.length >= maxItemsPerMemo) fail();
+      memo.items.length >= maxItemsPerMemo || memo.revision === Number.MAX_SAFE_INTEGER) fail();
   if (!edit.appendText.trim() || edit.appendText !== edit.appendText.trim() ||
       !turn.text.includes(edit.appendText)) fail();
   const ids = new Set();
@@ -58,10 +59,17 @@ function materialize(draft, reads, turn) {
   }
   if (memo.title !== memo.title.trim() || !validDueDate(memo.due_at) ||
       new Set(memo.tags).size !== memo.tags.length || memo.tags.some(tag => tag !== tag.trim())) fail();
+  const item = { text: edit.appendText, completed: false };
+  // Every canonical item UUID has the same JSON size as the selected memo UUID.
+  // Use that width for the next search page. Only the host assigns the item ID.
+  const nextMemo = {
+    ...memo, revision: memo.revision + 1, items: [...memo.items, { id: memo.id, ...item }],
+  };
+  jsonSnapshot({ matches: [nextMemo], hasMore: false }, { maxBytes: maxMemoResultBytes });
   return jsonSnapshot({
     reply: draft.reply,
-    changes: [{ ...memo, items: [...memo.items, { id: null, text: edit.appendText, completed: false }] }],
-  }, { maxBytes: 16 * 1024 });
+    changes: [{ ...memo, items: [...memo.items, { id: null, ...item }] }],
+  }, { maxBytes: maxMemoResultBytes });
 }
 
 // Construct once per worker with an explicit trusted complete() transport.
@@ -83,7 +91,7 @@ export function createRestrictedMemoService(options) {
     outputSchema: proposal,
     limits: {
       timeoutMs, maxSteps: 2, maxToolCalls: 1, maxCallsPerStep: 1, maxContextBytes: 32 * 1024,
-      maxResultBytes: 16 * 1024, maxOutputTokens: 512, maxConcurrency: 2,
+      maxResultBytes: maxMemoResultBytes, maxOutputTokens: 512, maxConcurrency: 2,
     },
     tools: [{
       name: "memo_search", description: "Search authorized memos by literal text. hasMore means ambiguous or incomplete.",

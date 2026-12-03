@@ -251,3 +251,90 @@ test("only trusted text-only composition is admitted; caller cannot inject histo
   await assert.rejects(service.run(prompt, { ...host(), save() {} }), code("INVALID_CONTRACT"));
   assert.equal(dispatched, 0);
 });
+
+const encodedBytes = value => Buffer.byteLength(JSON.stringify(value));
+const readLimit = 16 * 1024;
+const quotedItem = '添 "蓝杯" \\ 🌱';
+const savedItemId = "33333333-3333-4333-8333-333333333333";
+
+function memoAtReadBoundary(extraBytes = 0) {
+  const items = Array.from({ length: 14 }, (_, i) => ({
+    id: "00000000-0000-4000-8000-" + String(i).padStart(12, "0"),
+    text: String(i) + "a".repeat(985), completed: false,
+  }));
+  const memo = { ...fixture(), revision: 9, content: "", items };
+  const saved = { ...memo, revision: 10, items: [...items, { id: savedItemId, text: quotedItem, completed: false }] };
+  memo.content = saved.content = "a".repeat(readLimit + extraBytes - encodedBytes(page(saved)));
+  assert.equal(encodedBytes(page(saved)), readLimit + extraBytes);
+  assert.ok(encodedBytes(page(memo)) < readLimit);
+  return { memo, saved };
+}
+
+for (const extraBytes of [0, 1]) {
+  test("canonical readback with escaped and multibyte text at " + (readLimit + extraBytes) + " bytes", async () => {
+    const { memo, saved } = memoAtReadBoundary(extraBytes);
+    const before = JSON.stringify(memo);
+    let calls = 0, searches = 0;
+    const service = make(request => {
+      calls++;
+      if (request.tools.length) return read();
+      const current = request.messages.at(-1).value.matches[0];
+      return current.revision === 9 ? append({ revision: 9, appendText: quotedItem }) : clarify;
+    });
+    const context = record => host(() => { searches++; return page(record); });
+    const pending = service.run({ text: "Append " + quotedItem }, context(memo));
+    if (extraBytes) {
+      // Counting the old single-digit revision would incorrectly admit this row.
+      assert.equal(encodedBytes(page({ ...saved, revision: 9 })), readLimit);
+      await assert.rejects(pending, code("PROPOSAL_REVIEW_FAILED"));
+    } else {
+      const result = await pending;
+      const change = result.changes[0];
+      assert.equal(change.revision, 9);
+      assert.deepEqual({ ...change.items.at(-1) }, { id: null, text: quotedItem, completed: false });
+      const persisted = { ...change, revision: change.revision + 1, items: [
+        ...change.items.slice(0, -1), { ...change.items.at(-1), id: savedItemId },
+      ] };
+      assert.deepEqual(JSON.parse(JSON.stringify(persisted)), saved);
+      assert.deepEqual([calls, searches], [2, 1]);
+      const reopened = await service.run({ text: "Which checklist?" }, context(persisted));
+      assert.equal(reopened.changes.length, 0);
+    }
+    assert.deepEqual([calls, searches], extraBytes ? [2, 1] : [4, 2]);
+    assert.equal(JSON.stringify(memo), before);
+  });
+}
+
+test("only appends need a representable successor revision", async () => {
+  for (const [revision, clarifyOnly] of [
+    [Number.MAX_SAFE_INTEGER - 1, false], [Number.MAX_SAFE_INTEGER, false], [Number.MAX_SAFE_INTEGER, true],
+  ]) {
+    let calls = 0, searches = 0;
+    const service = make(request => {
+      calls++;
+      return request.tools.length ? read() : clarifyOnly ? clarify : append({ revision });
+    });
+    const pending = service.run(prompt, host(() => { searches++; return page({ ...fixture(), revision }); }));
+    if (clarifyOnly) assert.equal((await pending).changes.length, 0);
+    else if (revision === Number.MAX_SAFE_INTEGER) await assert.rejects(pending, code("PROPOSAL_REVIEW_FAILED"));
+    else assert.equal((await pending).changes[0].revision, revision);
+    assert.deepEqual([calls, searches], [2, 1]);
+  }
+});
+
+test("the final proposal has its own exact byte limit when the next read fits", async () => {
+  const { memo } = memoAtReadBoundary();
+  const change = { ...memo, items: [...memo.items, { id: null, text: quotedItem, completed: false }] };
+  const available = readLimit - encodedBytes({ reply: "", changes: [change] });
+  for (const extraBytes of [0, 1]) {
+    const reply = "r".repeat(available + extraBytes);
+    const draft = append({ revision: memo.revision, appendText: quotedItem });
+    draft.value.reply = reply;
+    let calls = 0, searches = 0;
+    const service = make(request => { calls++; return request.tools.length ? read() : draft; });
+    const pending = service.run({ text: "Append " + quotedItem }, host(() => { searches++; return page(memo); }));
+    if (extraBytes) await assert.rejects(pending, code("PROPOSAL_REVIEW_FAILED"));
+    else assert.equal(encodedBytes(await pending), readLimit);
+    assert.deepEqual([calls, searches], [2, 1]);
+  }
+});

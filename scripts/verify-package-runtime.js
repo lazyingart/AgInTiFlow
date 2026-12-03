@@ -157,7 +157,7 @@ try {
     console.error(`Verified packaged batch ${consumerBatches.length}/${batches.length} (${files.length} files, ${tests} cases)`);
   }
   const consumerTests = consumerBatches.reduce((total, batch) => total + batch.tests, 0);
-  assert.equal(consumerTests, 3963, "Required packaged consumer case count");
+  assert.equal(consumerTests, 3967, "Required packaged consumer case count");
   receipt = { version: manifest.version, files: packed.files.length, onlineDependencyResolution: true,
     preferOnline: true, installScriptsDisabled: true, consumerTests, testConcurrency,
     consumerTimeoutMs: batches.length * batchTimeoutMs, batchTimeoutMs, consumerBatches,
