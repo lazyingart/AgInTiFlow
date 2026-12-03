@@ -2,6 +2,8 @@
 
 Run `aginti api codex` or `aginti api claude`. Inside the interactive CLI, use `/api codex` or `/api claude`. This opens a text conversation. Type `/exit` to return to AgInTi.
 
+To check a connection without sending a message, run `aginti api codex --status` or `aginti api claude --status`. Press Enter for the official endpoint, type `temp` for the LazyingArt gateway, or enter a compatible base URL. Paste the key when prompted. On a gateway, the command reads the advertised model, generation availability and any allowance associated with that key. Codex reports daily and lifetime amounts in US dollars, including pending reservations. Claude currently has no local allowance report. On an official or custom endpoint the check reads its model catalog. The provider's own billing balance is unavailable through this command.
+
 1. Press Enter for the official API, type `temp` for the LazyingArt gateway, or paste the compatible server’s URL.
 2. Check the destination printed above the key prompt. Enter the key issued for that destination. Input is hidden. The key and conversation live in memory until you leave the connection.
 3. Choose a model. The picker reads the server’s catalog, groups Codex or Claude models first, and sorts those models by their reported creation dates. The first matching ID is the suggested default. If your OpenAI key lists only general GPT text models, choose one explicitly. A custom server without a model catalog accepts a manually entered ID.

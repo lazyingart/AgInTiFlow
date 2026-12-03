@@ -138,3 +138,50 @@ test("an official key listing only general GPT models requires an explicit choic
   }
   assert.deepEqual(requests.map(r => r.method), ["GET", "GET", "POST"]);
 });
+
+const period = { limit: 250000000, spent: 89250, reserved: 1000, remaining: 249909750 };
+const usage = { route: "codex", model: "codex-fixture", status: "hold", reason: "downstream_eligibility_hold",
+  provider_balance: null, local: { unit: "USD_nanodollars", utc_day: "2026-12-04", daily: period, lifetime: period } };
+
+test("status reads the temp key's allowance at nanodollar precision even while generation is held", async () => {
+  const { client, requests } = fixture("codex", () => usage, { baseURL: "temp" });
+  const seen = [];
+  await personalApiCommand(["codex", "--status"], { interactive: true, ask: () => "temp",
+    secret: () => key, connect: () => client, print: line => seen.push(line) });
+  assert.deepEqual(requests.map(r => [r.method, r.url.href, r.headers.get("authorization"), r.body]), [
+    ["GET", "https://codex-temp-api.lazying.art/v1/usage", "Bearer " + key, null],
+  ]);
+  assert.ok(seen.some(line => line.includes("Generation on hold (downstream_eligibility_hold)")));
+  assert.ok(seen.includes("2026-12-04 UTC · $0.24990975 gateway allowance left of $0.25 ($0.00008925 spent, $0.000001 reserved)"));
+  assert.ok(seen.includes("Provider balance unavailable."));
+  assert.ok(!seen.join().includes(key));
+});
+
+test("status rejects inconsistent meters, foreign health, unknown units and invalid dates", async () => {
+  for (const change of [
+    { route: "claude" }, { model: "line\nbreak" }, { provider_balance: 12 }, { local: null },
+    { local: { ...usage.local, unit: "USD" } }, { local: { ...usage.local, utc_day: "2026-02-30" } },
+    { local: { ...usage.local, daily: { ...period, remaining: period.limit } } },
+    { local: { ...usage.local, daily: { ...period, spent: -1 } } },
+    { local: { ...usage.local, daily: { ...period, limit: 2 ** 54 } } },
+  ]) {
+    const { client, requests } = fixture("codex", () => ({ ...usage, ...change }), { baseURL: "temp" });
+    await assert.rejects(client.status(), /invalid or incomplete/);
+    assert.deepEqual(requests.map(r => r.method), ["GET"]);
+  }
+  const denied = fixture("claude", () => new Response(null, { status: 401 }), { baseURL: "temp" });
+  await assert.rejects(denied.client.status(), { status: 401 });
+  assert.equal(denied.requests.length, 1);
+});
+
+test("official and private compatible endpoints receive only the catalog GET for status", async () => {
+  for (const [family, url] of [["codex", ""], ["claude", "https://host.example/teams/one/v1"]]) {
+    const { client, requests } = fixture(family, () => ({ data: [{ id: family + "-fixture" }] }), { baseURL: url });
+    const seen = [];
+    await personalApiCommand([family, "--status"], { interactive: true, ask: () => url,
+      secret: () => key, connect: () => client, print: line => seen.push(line) });
+    assert.deepEqual(requests.map(r => [r.method, r.url.href]), [["GET", client.endpoint.baseURL + "/models"]]);
+    assert.ok(seen.includes(family + "-fixture")); assert.ok(seen.includes("Provider balance unavailable."));
+    assert.ok(!seen.some(line => line.includes("gateway allowance")));
+  }
+});

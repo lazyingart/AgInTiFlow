@@ -94,6 +94,30 @@ function answerFrom(raw, operation) {
   return text;
 }
 
+function gatewayHealth(report, family) {
+  if (report?.route !== family || !validModel(report.model) || !["hold", "ready"].includes(report.status) ||
+      (report.status === "ready" ? report.reason !== null : typeof report.reason !== "string" ||
+        !/^[a-z][a-z0-9_]{0,79}$/u.test(report.reason))) throw invalidResponse();
+  return { models: [report.model], status: report.status, reason: report.reason };
+}
+
+function gatewayAllowance(report, family) {
+  if (report.provider_balance !== null) throw invalidResponse();
+  if (family === "claude" && report.local === null) return null;
+  const local = report.local;
+  if (family !== "codex" || local?.unit !== "USD_nanodollars" ||
+      typeof local.utc_day !== "string" || !/^\d{4}-\d{2}-\d{2}$/u.test(local.utc_day) ||
+      !Number.isFinite(Date.parse(local.utc_day)) ||
+      new Date(local.utc_day).toISOString().slice(0, 10) !== local.utc_day) throw invalidResponse();
+  function period(value) {
+    const fields = ["spent", "reserved", "remaining", "limit"];
+    if (!value || !fields.every(k => Number.isSafeInteger(value[k]) && value[k] >= 0) ||
+        value.remaining !== Math.max(0, value.limit - value.spent - value.reserved)) throw invalidResponse();
+    return Object.fromEntries(fields.map(k => [k, value[k]]));
+  }
+  return { day: local.utc_day, daily: period(local.daily), lifetime: period(local.lifetime) };
+}
+
 export function connectPersonalApi({ family, baseURL, apiKey, protocol, fetchImpl = fetch }) {
   const endpoint = resolveApiEndpoint(family, baseURL, protocol);
   if (typeof apiKey !== "string" || !/^[\x21-\x7e]{1,1024}$/u.test(apiKey)) throw new Error("Enter the key issued for this endpoint.");
@@ -116,14 +140,15 @@ export function connectPersonalApi({ family, baseURL, apiKey, protocol, fetchImp
     throw Object.assign(new Error(`Endpoint returned HTTP ${status}.${body ? " No retry was sent." : ""}`), { status });
   }
   async function discover() {
-    if (endpoint.gateway) {
-      const h = await request(endpoint.origin + "/healthz");
-      if (h?.route !== family || !validModel(h.model) || !["hold", "ready"].includes(h.status) ||
-          (h.status === "ready" ? h.reason !== null : typeof h.reason !== "string" || !/^[a-z][a-z0-9_]{0,79}$/u.test(h.reason))) throw invalidResponse();
-      return { models: [h.model], status: h.status, reason: h.reason };
-    }
+    if (endpoint.gateway) return gatewayHealth(await request(endpoint.origin + "/healthz"), family);
     const models = listedModels(endpoint, await request(endpoint.baseURL + "/models"));
     return { models, status: "listed", reason: null };
+  }
+  async function status() {
+    if (!endpoint.gateway) return discover();
+    // The authenticated usage snapshot includes this route's health and the caller's allowance.
+    const report = await request(endpoint.baseURL + "/usage");
+    return { ...gatewayHealth(report, family), allowance: gatewayAllowance(report, family) };
   }
   // History is private to this connection and model; temp accepts only the current user message.
   let history = [], historyModel;
@@ -159,5 +184,5 @@ export function connectPersonalApi({ family, baseURL, apiKey, protocol, fetchImp
     }
     return text;
   }
-  return Object.freeze({ endpoint, discover, send });
+  return Object.freeze({ endpoint, discover, status, send });
 }

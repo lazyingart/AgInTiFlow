@@ -161,6 +161,24 @@ for (const [route, family, model, reason] of [
   });
 }
 
+test('both temp usage reports work over the native public handlers without submitting a prompt', options, async t => {
+  const gateway = await fixture(t);
+  for (const family of ['codex', 'claude']) {
+    const wire = gateway.transport(family);
+    const connection = connectPersonalApi({ family, baseURL: origins[family], apiKey: gateway.keys[family], fetchImpl: wire.fetchImpl });
+    const snapshot = await connection.status();
+    assert.equal(snapshot.status, 'hold');
+    if (family === 'claude') assert.equal(snapshot.allowance, null);
+    else {
+      assert.ok(snapshot.allowance.daily.limit > 0);
+      assert.deepEqual(snapshot.allowance.daily, { limit: snapshot.allowance.daily.limit, spent: 0,
+        reserved: 0, remaining: snapshot.allowance.daily.limit });
+    }
+    assert.deepEqual(wire.traffic.map(r => [r.method, r.path, r.bearer, r.body]), [['GET', '/v1/usage', true, null]]);
+  }
+  assert.deepEqual(await gateway.calls(), []);
+});
+
 test('personal Codex owner transport sends the fixed wire format and blocks duplicate dispatch', options, async t => {
   const gateway = await fixture(t);
   const wire = gateway.transport('codex', true);
