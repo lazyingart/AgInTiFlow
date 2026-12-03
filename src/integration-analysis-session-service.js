@@ -4409,12 +4409,29 @@ function createService(options, { testOnly }) {
   const activeRuns = new Map();
   // Durable runs waiting for the existing bounded queue, not a second executor.
   const deferredPaperScopes = new Map();
-  let paperRecoveryScanScheduled = false;
+  let paperRecoveryScan = null;
   const pendingDocumentArtifacts = new Map();
   const runQueue = [];
+  const pendingAdmissionsByScope = new Map();
+  let pendingAdmissions = 0;
   const ownershipLockPath = path.join(stateRoot, ".analysis-session-owner.lock");
   let plannerRunsInFlight = 0;
-  let mutationTail = Promise.resolve();
+  let exclusiveTail = Promise.resolve();
+  const scopeTails = new Map();
+
+  // A root-wide writer still covers every durable check, reservation and write.
+  // A second FIFO bounds optional recovery to a single outstanding worker.
+  function createFifoLock() {
+    let tail = Promise.resolve();
+    return () => {
+      const previous = tail;
+      const { promise, resolve: release } = Promise.withResolvers();
+      tail = promise;
+      return previous.then(() => release);
+    };
+  }
+  const acquireWriter = createFifoLock();
+  const acquireRecovery = createFifoLock();
   let visionTail = Promise.resolve();
   let ownershipPromise = null;
   let ownershipTask = null;
@@ -4422,7 +4439,8 @@ function createService(options, { testOnly }) {
   let ownershipHeld = false;
   let draining = false;
   let drainMode = null;
-  let drainPromise = null;
+  let drainTask = null;
+  let escalateTimedOutWait = null;
   let stateAccessClosed = false;
   let closed = false;
   let startupRecoveryProof = null;
@@ -4436,9 +4454,49 @@ function createService(options, { testOnly }) {
     return date.toISOString();
   }
 
-  function serialized(task) {
-    const operation = mutationTail.then(task, task);
-    mutationTail = operation.catch(() => {});
+  function pendingStateWork() {
+    return Promise.all([exclusiveTail, ...scopeTails.values()]);
+  }
+
+  // Pre-listen recovery needs one uninterrupted view of the entire root.
+  function exclusively(task) {
+    const operation = pendingStateWork().then(task);
+    exclusiveTail = operation.catch(() => {});
+    return operation;
+  }
+
+  function withStateWriter(key, task) {
+    const operation = Promise.all([exclusiveTail, scopeTails.get(key)]).then(async () => {
+      let releaseWriter = await acquireWriter();
+      let releaseRecovery;
+      const locks = {
+        async reserveRecovery() {
+          releaseWriter();
+          releaseRecovery = await acquireRecovery();
+          releaseWriter = await acquireWriter();
+        },
+        async callWorker(request) {
+          if (!releaseRecovery) throw new Error("Worker recovery reservation is required");
+          releaseWriter();
+          try {
+            return await request();
+          } finally {
+            releaseWriter = await acquireWriter();
+          }
+        },
+      };
+      try {
+        return await task(locks);
+      } finally {
+        releaseWriter();
+        releaseRecovery?.();
+      }
+    });
+    const forget = () => {
+      if (scopeTails.get(key) === done) scopeTails.delete(key);
+    };
+    const done = operation.then(forget, forget);
+    scopeTails.set(key, done);
     return operation;
   }
 
@@ -4718,7 +4776,7 @@ function createService(options, { testOnly }) {
     );
     if (startupRecoveryProof) return startupRecoveryProof;
     if (startupRecoveryPromise) return startupRecoveryPromise;
-    const operation = serialized(async () => {
+    const operation = exclusively(async () => {
       if (closed || stateAccessClosed) {
         fail("ANALYSIS_SERVICE_CLOSED", "Durable analysis startup recovery is unavailable after close.", {
           status: 503,
@@ -5137,33 +5195,30 @@ function createService(options, { testOnly }) {
     return changed;
   }
 
-  async function reconcileDocumentCommitIntents(scope, state, { signal } = {}) {
+  function needsCommitRecovery(state, intent) {
+    if (intent.status !== "pending") return false;
+    if (!(isFileWorkerCommitIntent(intent) ? fileWorkerClient : documentWorkerClient)) return false;
+    const run = state.runs.find(candidate => candidate.id === intent.runId);
+    // The live planner owns its authorize -> commit -> ACK sequence.
+    if (run && !TERMINAL_RUN_STATUSES.has(run.status) && activeRuns.has(run.id)) return false;
+    return !(run?.status === "cancelled" && state.documentDeletionIntents.some(
+      deletion => deletion.reason === "cancelled-run" && deletion.runId === run.id
+    ));
+  }
+
+  async function reconcileDocumentCommitIntents(scope, state, { signal, callWorker }) {
     let changed = false;
     const irrecoverableReceipts = new Set();
     const irrecoverableRefs = new Set();
     const terminalCommitLoss = (error) =>
       (error.status === 410 && error.workerCode === "ARTIFACT_CONTENT_GONE") ||
       (error.status === 409 && error.workerCode === "IDEMPOTENCY_CONFLICT");
-    for (const intent of state.documentCommitIntents.filter(({ status }) => status === "pending")) {
+    for (const intent of state.documentCommitIntents) {
+      if (!needsCommitRecovery(state, intent)) continue;
       const fileWorkerIntent = isFileWorkerCommitIntent(intent);
       const workerClient = fileWorkerIntent ? fileWorkerClient : documentWorkerClient;
-      if (!workerClient) continue;
-      const run = state.runs.find((candidate) => candidate.id === intent.runId);
-      // The live planner owns the normal authorize -> worker commit -> ACK
-      // sequence. Reconciliation is only a crash/restart path; committing here
-      // while that planner is active would consume its pending authority before
-      // onDocumentCommitIntent can validate it.
-      if (run && !TERMINAL_RUN_STATUSES.has(run.status) && activeRuns.has(run.id)) continue;
-      if (
-        run?.status === "cancelled" &&
-        state.documentDeletionIntents.some(
-          (deletion) => deletion.reason === "cancelled-run" && deletion.runId === run.id
-        )
-      ) {
-        continue;
-      }
       try {
-        const ack = await workerClient.commitArtifacts(
+        const ack = await callWorker(() => workerClient.commitArtifacts(
           scopeWithRun(scope, intent.threadId, intent.runId),
           {
             receiptDigest: intent.receiptDigest,
@@ -5172,7 +5227,7 @@ function createService(options, { testOnly }) {
               : documentWorkerCommitObjects(intent.objects),
           },
           { signal }
-        );
+        ));
         intent.status = "committed";
         intent.updatedAt = timestamp();
         intent.workerAckDigest = ack.digest;
@@ -5251,7 +5306,7 @@ function createService(options, { testOnly }) {
     return true;
   }
 
-  async function reconcileDocumentDeletionIntents(scope, state, { signal } = {}) {
+  async function reconcileDocumentDeletionIntents(scope, state, { signal, callWorker }) {
     let changed = false;
     const exactManifestIsAbsent = async (intent) => {
       const workerClient = isFileWorkerDeletionIntent(intent) ? fileWorkerClient : documentWorkerClient;
@@ -5267,7 +5322,7 @@ function createService(options, { testOnly }) {
         if (!artifact) corrupt();
         let observation;
         try {
-          observation = await workerClient.content(
+          observation = await callWorker(() => workerClient.content(
             Object.freeze({
               principalId: scope.principalId,
               browserSessionId: scope.browserSessionId,
@@ -5284,7 +5339,7 @@ function createService(options, { testOnly }) {
               metadataOnly: true,
             }),
             { signal }
-          );
+          ));
         } catch (error) {
           if (
             (error instanceof IntegrationDocumentWorkerError || error instanceof IntegrationFileWorkerError) &&
@@ -5313,7 +5368,7 @@ function createService(options, { testOnly }) {
       });
       try {
         if (intent.status === "pending") {
-          const prepared = await workerClient.deleteObjects(
+          const prepared = await callWorker(() => workerClient.deleteObjects(
             workerScope,
             {
               deletionId: intent.deletionId,
@@ -5321,7 +5376,7 @@ function createService(options, { testOnly }) {
               objects: intent.objects,
             },
             { signal }
-          );
+          ));
           intent.status = prepared.status === "committed" ? "committed" : "prepared";
           intent.updatedAt = timestamp();
           intent.workerAckDigest = prepared.digest;
@@ -5330,7 +5385,7 @@ function createService(options, { testOnly }) {
           changed = true;
         }
         if (intent.status === "prepared") {
-          const committed = await workerClient.deleteObjects(
+          const committed = await callWorker(() => workerClient.deleteObjects(
             workerScope,
             {
               deletionId: intent.deletionId,
@@ -5338,7 +5393,7 @@ function createService(options, { testOnly }) {
               objects: intent.objects,
             },
             { signal }
-          );
+          ));
           if (committed.status !== "committed") {
             fail("ANALYSIS_DOCUMENT_WORKER_UNAVAILABLE", "Document deletion is still pending.", { status: 503 });
           }
@@ -5399,17 +5454,29 @@ function createService(options, { testOnly }) {
     return changed;
   }
 
-  async function loadRecoveredState(scope, { create = false, recoverySignal } = {}) {
+  async function loadRecoveredState(scope, { create = false, recoverySignal, locks } = {}) {
+    let state = await readState(scope, { create });
+    if (locks && state && (
+      state.documentCommitIntents.some(intent => needsCommitRecovery(state, intent)) ||
+      state.documentDeletionIntents.some(intent => !TERMINAL_DOCUMENT_DELETION_STATUSES.has(intent.status) &&
+        (isFileWorkerDeletionIntent(intent) ? fileWorkerClient : documentWorkerClient))
+    )) {
+      // A waiting scope keeps its FIFO position, never a large parsed snapshot or
+      // the writer. Only the recovery slot holder may park a snapshot across I/O.
+      state = null;
+      await locks.reserveRecovery();
+      state = await readState(scope, { create });
+    }
+    const callWorker = locks?.callWorker ?? (request => request());
     deferredPaperScopes.delete(scopeDigest(scope));
-    const state = await readState(scope, { create });
     if (!state) return null;
     const reconciledDocuments = await reconcileDocumentCommitIntents(scope, state, {
-      signal: recoverySignal,
+      signal: recoverySignal, callWorker,
     });
     const scheduled = [];
     try {
       const recoveredRuns = recoverInterruptedRuns(state, scheduled);
-      const reconciledDeletions = await reconcileDocumentDeletionIntents(scope, state, { signal: recoverySignal });
+      const reconciledDeletions = await reconcileDocumentDeletionIntents(scope, state, { signal: recoverySignal, callWorker });
       if (recoveredRuns || reconciledDocuments || reconciledDeletions) {
         state.revision += 1;
         await writeState(scope, state);
@@ -5426,13 +5493,13 @@ function createService(options, { testOnly }) {
   }
 
   async function mutate(scope, task, { create = false, receipt = null } = {}) {
-    return serialized(async () => {
+    return withStateWriter(scopeDigest(scope), async locks => {
       const identity = receipt
         ? normalizedMutationIdentity(scope, receipt.pathname, receipt.payload, receipt.context, {
             required: !testOnly,
           })
         : null;
-      const state = await loadRecoveredState(scope, { create });
+      const state = await loadRecoveredState(scope, { create, locks });
       if (!state) return task(null);
       const outcome = await task(state);
       const receiptDeferred = outcome?.deferReceipt === true;
@@ -5454,8 +5521,8 @@ function createService(options, { testOnly }) {
   }
 
   async function inspect(scope, task) {
-    return serialized(async () => {
-      const state = await loadRecoveredState(scope);
+    return withStateWriter(scopeDigest(scope), async locks => {
+      const state = await loadRecoveredState(scope, { locks });
       return task(state);
     });
   }
@@ -7368,28 +7435,72 @@ function createService(options, { testOnly }) {
 
   function pumpQueue() {
     if (drainMode === "abort" || closed || startupRecoveryInProgress) return;
-    while (plannerRunsInFlight < INTEGRATION_ANALYSIS_SESSION_LIMITS.maximumConcurrentPlannerRuns) {
-      const entry = runQueue[0];
-      if (!entry || entry.phase === "persisting-queued") break;
-      runQueue.shift();
+    const blockedScopes = new Set();
+    for (const entry of [...runQueue]) {
+      if (plannerRunsInFlight >= INTEGRATION_ANALYSIS_SESSION_LIMITS.maximumConcurrentPlannerRuns) break;
+      if (entry.phase === "persisting-queued") blockedScopes.add(entry.scopeKey);
+      // The earlier durable write fences its own scope. Keep FIFO order among
+      // all eligible entries while independent scopes use the available slots.
+      if (blockedScopes.has(entry.scopeKey)) continue;
+      removeFromQueue(entry);
       if (activeRuns.get(entry.runId) !== entry || entry.phase !== "queued") continue;
       entry.phase = "starting";
       entry.slotReserved = true;
       plannerRunsInFlight += 1;
       launchScheduledRun(entry);
     }
-    if (!paperRecoveryScanScheduled && deferredPaperScopes.size > 0 && paperQueueHasSpace()) {
-      paperRecoveryScanScheduled = true;
-      serialized(async () => {
-        for (const [scopeKey, scope] of [...deferredPaperScopes]) {
+    if (!paperRecoveryScan && deferredPaperScopes.size > 0 && paperQueueHasSpace()) {
+      const scopes = [...deferredPaperScopes];
+      paperRecoveryScan = (async () => {
+        for (const [key, scope] of scopes) {
           if (closed || drainMode === "abort") break;
-          if (paperQueueHasSpace(scopeKey)) await loadRecoveredState(scope);
+          await withStateWriter(key, async locks => {
+            if (deferredPaperScopes.has(key) && paperQueueHasSpace(key)) {
+              await loadRecoveredState(scope, { locks });
+            }
+          });
         }
-      }).catch(() => {}).finally(() => { paperRecoveryScanScheduled = false; });
+      })().catch(() => {}).finally(() => { paperRecoveryScan = null; });
     }
   }
 
+  function requireRunAdmission() {
+    if (draining || stateAccessClosed || closed) {
+      fail("ANALYSIS_SERVICE_DRAINING", "Durable analysis service is draining and cannot accept a new run.", {
+        status: 503,
+      });
+    }
+  }
+
+  // Reserve at the service boundary, before a stalled scope can retain an
+  // unbounded number of prompts or attachments awaiting durable admission.
+  function boundedRunAdmission(handler) {
+    return async (payload, context) => {
+      requireRunAdmission();
+      const scope = normalizeScopeFromContext(context);
+      const key = scopeDigest(scope);
+      const count = pendingAdmissionsByScope.get(key) ?? 0;
+      if (pendingAdmissions >= INTEGRATION_ANALYSIS_SESSION_LIMITS.maximumQueuedPlannerRuns) {
+        conflict("ANALYSIS_QUEUE_SATURATED", "Too many analysis requests are awaiting admission.");
+      }
+      if (count >= INTEGRATION_ANALYSIS_SESSION_LIMITS.maximumQueuedPlannerRunsPerScope) {
+        conflict("ANALYSIS_SCOPE_QUEUE_SATURATED", "Too many requests for this scope are awaiting admission.");
+      }
+      pendingAdmissions++;
+      pendingAdmissionsByScope.set(key, count + 1);
+      try {
+        return await handler(payload, context, scope);
+      } finally {
+        pendingAdmissions--;
+        const remaining = pendingAdmissionsByScope.get(key) - 1;
+        if (remaining) pendingAdmissionsByScope.set(key, remaining);
+        else pendingAdmissionsByScope.delete(key);
+      }
+    };
+  }
+
   async function createRun(
+    scope,
     payload,
     context,
     previousRunId = null,
@@ -7400,17 +7511,15 @@ function createService(options, { testOnly }) {
         status: 500,
       });
     }
-    if (draining || stateAccessClosed || closed) {
-      fail("ANALYSIS_SERVICE_DRAINING", "Durable analysis service is draining and cannot accept a new run.", {
-        status: 503,
-      });
-    }
-    const scope = normalizeScopeFromContext(context);
+    requireRunAdmission();
     const threadId = validateIntegrationThreadId(
       previousRunId
         ? await inspect(scope, (state) => findRun(state, previousRunId).threadId)
         : payload.threadId
     );
+    // Resume looked up the original thread asynchronously. Drain may have
+    // started before this run registered its planner entry.
+    if (previousRunId) requireRunAdmission();
     const prompt = conversationText(normalizePrompt(payload.input?.text ?? ""), "analysis prompt");
     if (payload.input?.searchInference !== undefined && typeof payload.input.searchInference !== "boolean") {
       fail("INVALID_REQUEST", "Search inference control must be a boolean.", { status: 400 });
@@ -7651,7 +7760,7 @@ function createService(options, { testOnly }) {
     for (;;) {
       const entries = [...activeRuns.values()];
       if (entries.length === 0) {
-        await mutationTail;
+        await Promise.all([pendingStateWork(), paperRecoveryScan]);
         if (activeRuns.size === 0) return;
         continue;
       }
@@ -7686,24 +7795,57 @@ function createService(options, { testOnly }) {
     }
   }
 
-  async function waitBounded(promise, timeoutMs) {
-    let timeout;
-    const expired = new Promise((_, reject) => {
-      timeout = setTimeout(() => {
-        reject(
-          new IntegrationAnalysisSessionError(
-            "ANALYSIS_DRAIN_TIMEOUT",
-            "Durable analysis service did not drain within its bounded deadline.",
-            { status: 504 }
-          )
-        );
-      }, timeoutMs);
-    });
-    try {
-      return await Promise.race([promise, expired]);
-    } finally {
-      clearTimeout(timeout);
+  function startDrain(mode) {
+    if (drainTask) {
+      if (mode === "abort" && !stateAccessClosed && escalateTimedOutWait) {
+        drainMode = "abort";
+        escalateTimedOutWait();
+        escalateTimedOutWait = null;
+      }
+      return drainTask;
     }
+    draining = true;
+    drainMode = mode;
+    const escalation = Promise.withResolvers();
+
+    drainTask = createAnalysisDrainTask(async () => {
+      try {
+        await Promise.all([pendingStateWork(), paperRecoveryScan]);
+        if (drainMode === "wait") pumpQueue();
+        for (;;) {
+          let idle;
+          if (drainMode === "wait") {
+            idle = waitForIdleInternal();
+            await Promise.race([idle, escalation.promise]);
+          }
+          if (drainMode === "abort") {
+            for (const entry of [...activeRuns.values()]) await cancelEntryForDrain(entry);
+          }
+          await (idle ?? waitForIdleInternal());
+          // An admitted state read can discover recovery work during the idle
+          // check. Seal admissions with the writer barrier before releasing the root.
+          const sealed = await exclusively(() => {
+            if (activeRuns.size || paperRecoveryScan) return false;
+            stateAccessClosed = true;
+            return true;
+          });
+          if (sealed) break;
+        }
+        await Promise.all([pendingStateWork(), paperRecoveryScan]);
+        await releaseOwnership();
+        closed = true;
+        return Object.freeze({ drained: true, closed: true, mode: drainMode, activeRuns: 0, queuedRuns: 0 });
+      } catch (error) {
+        // Only a failure of the cleanup itself releases this task for retry.
+        drainTask = null;
+        throw error;
+      } finally {
+        escalateTimedOutWait = null;
+      }
+    }, () => {
+      if (drainMode === "wait" && !stateAccessClosed) escalateTimedOutWait = escalation.resolve;
+    });
+    return drainTask;
   }
 
   async function beginDrain(optionsValue = {}) {
@@ -7719,32 +7861,11 @@ function createService(options, { testOnly }) {
     if (closed) {
       return Object.freeze({ drained: true, closed: true, mode, activeRuns: 0, queuedRuns: 0 });
     }
-    if (drainPromise) return drainPromise;
-    draining = true;
-    drainMode = mode;
-    const operation = (async () => {
-      await mutationTail;
-      if (mode === "abort") {
-        for (const entry of [...activeRuns.values()]) await cancelEntryForDrain(entry);
-      } else {
-        pumpQueue();
-      }
-      await waitBounded(waitForIdleInternal(), timeoutMs);
-      stateAccessClosed = true;
-      await mutationTail;
-      await releaseOwnership();
-      closed = true;
-      return Object.freeze({ drained: true, closed: true, mode, activeRuns: 0, queuedRuns: 0 });
-    })();
-    drainPromise = operation.catch((error) => {
-      drainPromise = null;
-      throw error;
-    });
-    return drainPromise;
+    return startDrain(mode).wait(timeoutMs);
   }
 
   async function attestation() {
-    await serialized(async () => ensureRoot());
+    await withStateWriter(null, () => ensureRoot());
     const unsigned = Object.freeze({
       schemaVersion: INTEGRATION_ANALYSIS_SESSION_SCHEMA_VERSION,
       owner: "aginti",
@@ -8209,12 +8330,12 @@ function createService(options, { testOnly }) {
       );
     },
 
-    async startRun(payload, context) {
+    startRun: boundedRunAdmission(async (payload, context, scope) => {
       exact(payload, ["threadId", "input"], ["threadId", "input"], "start run request");
       exact(payload.input, ["text", "search", "searchInference", "inference", "attachments"], ["text"], "start run input");
-      const run = await createRun(payload, context, null);
+      const run = await createRun(scope, payload, context, null);
       return Object.freeze({ run });
-    },
+    }),
 
     async getRunStatus(payload, context) {
       exact(payload, ["runId"], ["runId"], "get run status request");
@@ -8424,7 +8545,7 @@ function createService(options, { testOnly }) {
       return Object.freeze({ run: result });
     },
 
-    async resumeRun(payload, context) {
+    resumeRun: boundedRunAdmission(async (payload, context, scope) => {
       exact(
         payload,
         ["runId", "input", "reuseAttachments"],
@@ -8440,7 +8561,6 @@ function createService(options, { testOnly }) {
       if (payload.input !== undefined) {
         exact(payload.input, ["text", "search", "searchInference", "inference", "attachments"], ["text"], "resume run input");
       }
-      const scope = normalizeScopeFromContext(context);
       const previousInput = await inspect(scope, (state) => {
         const previous = findRun(state, payload.runId);
         if (!TERMINAL_RUN_STATUSES.has(previous.status)) {
@@ -8512,13 +8632,14 @@ function createService(options, { testOnly }) {
         await beforeAttachmentRetryCreate?.(Object.freeze({ runId: payload.runId }));
       }
       const run = await createRun(
+        scope,
         { input: nextInput },
         context,
         payload.runId,
         { requireHeadPrevious: payload.input === undefined }
       );
       return Object.freeze({ run });
-    },
+    }),
 
     async listArtifacts(payload, context) {
       exact(payload, ["threadId", "runId"], [], "list artifacts request");
@@ -8672,8 +8793,48 @@ function createService(options, { testOnly }) {
     },
   });
   SESSION_BRAND.add(service);
-  SESSION_METADATA.set(service, Object.freeze({ testOnly, modelProvider: analysisRunner.attestation?.provider }));
+  SESSION_METADATA.set(service, Object.freeze({ testOnly, modelProvider: analysisRunner.attestation?.provider, startDrain }));
   return service;
+}
+
+// One cleanup owns the resources. Timed-out callers unsubscribe even if the
+// worker stays stalled indefinitely. Only live waiters retain a timer or callback.
+export function createAnalysisDrainTask(cleanup, onTimeout) {
+  const done = Promise.resolve().then(cleanup);
+  const waiters = new Set();
+  let settled = false;
+  function finish() {
+    settled = true;
+    for (const notify of waiters) notify();
+    waiters.clear();
+  }
+  done.then(finish, finish);
+  function wait(timeoutMs) {
+    if (settled) return done;
+    return new Promise((resolve, reject) => {
+      const notify = () => { clearTimeout(timer); resolve(done); };
+      const timer = setTimeout(() => {
+        waiters.delete(notify);
+        onTimeout?.();
+        reject(new IntegrationAnalysisSessionError("ANALYSIS_DRAIN_TIMEOUT",
+          "Durable analysis service did not drain within its bounded deadline.", { status: 504 }));
+      }, timeoutMs);
+      waiters.add(notify);
+    });
+  }
+  return { done, wait };
+}
+
+export async function closeIntegrationAnalysisSessionResources(service, timeoutMs) {
+  try {
+    await service.close({ mode: "abort", timeoutMs });
+  } catch (error) {
+    const metadata = SESSION_METADATA.get(service);
+    if (error?.code !== "ANALYSIS_DRAIN_TIMEOUT" || !metadata) throw error;
+    // The composition owns this unbounded join. Its callers have independent
+    // deadlines, and coordinator descriptors stay open until the drain finishes.
+    await metadata.startDrain("abort").done;
+  }
 }
 
 export function integrationAnalysisSessionModelLabel(value) {

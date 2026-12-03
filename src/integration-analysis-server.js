@@ -14,7 +14,11 @@ import {
 } from "./integration-api.js";
 import { createSystemdPreferredIntegrationAnalysisCoordinator } from "./integration-analysis-coordinator.js";
 import { createIntegrationAnalysisPlanner } from "./integration-analysis-planner.js";
-import { createIntegrationAnalysisSessionService } from "./integration-analysis-session-service.js";
+import {
+  closeIntegrationAnalysisSessionResources,
+  createAnalysisDrainTask,
+  createIntegrationAnalysisSessionService,
+} from "./integration-analysis-session-service.js";
 import { createIntegrationAnalysisVisionClient } from "./integration-analysis-vision.js";
 import {
   INTEGRATION_ANALYSIS_LISTEN_HOST,
@@ -188,47 +192,62 @@ function compositionCloseTimeout(optionsValue) {
   return timeoutMs;
 }
 
-async function closeProductionResources({ server, sessionService, coordinator, timeoutMs }) {
-  const failures = [];
+function createProductionResourceCloser({ server, sessionService, coordinator }) {
+  let task = null;
+  let httpStopped = false;
+  let httpFailure;
   let serverResult = Object.freeze({ closed: true, forced: false });
 
-  if (server) {
-    try {
-      // Node stops accepting new connections as soon as close() is invoked. Wait
-      // for that bounded HTTP shutdown before touching the durable run authority.
-      serverResult = await server.close({ timeoutMs });
-    } catch (error) {
-      failures.push(error);
-      server.server?.closeAllConnections?.();
+  async function cleanup(timeoutMs) {
+    if (server && !httpStopped) {
       try {
-        server.server?.close?.(() => {});
-      } catch {
-        // Continue with the durable-service drain and coordinator teardown.
+        // Stop HTTP acceptance before draining the durable run authority.
+        serverResult = await server.close({ timeoutMs });
+      } catch (error) {
+        httpFailure = error;
+        server.server?.closeAllConnections?.();
+        try {
+          server.server?.close?.(() => {});
+        } catch {
+          // Continue with the durable-service drain.
+        }
+      }
+      httpStopped = true;
+    }
+
+    const failures = httpFailure ? [httpFailure] : [];
+    if (sessionService) {
+      try {
+        await closeIntegrationAnalysisSessionResources(sessionService, timeoutMs);
+      } catch (error) {
+        // A genuine session failure leaves its coordinator available for a retry.
+        // Only the session phase is retried. A caller deadline never arrives here
+        // for the native service because its cleanup has a separate completion.
+        task = null;
+        if (!failures.length) throw error;
+        throw new AggregateError([...failures, error], "Analysis production resources did not close cleanly.");
       }
     }
-  }
-
-  if (sessionService) {
-    try {
-      await sessionService.close({ mode: "abort", timeoutMs });
-    } catch (error) {
-      failures.push(error);
+    if (coordinator) {
+      try {
+        await coordinator.close();
+      } catch (error) {
+        failures.push(error);
+      }
     }
-  }
-
-  if (coordinator) {
-    try {
-      await coordinator.close();
-    } catch (error) {
-      failures.push(error);
+    if (failures.length === 1) throw failures[0];
+    if (failures.length > 1) {
+      throw new AggregateError(failures, "Analysis production resources did not close cleanly.");
     }
+    return serverResult;
   }
 
-  if (failures.length === 1) throw failures[0];
-  if (failures.length > 1) {
-    throw new AggregateError(failures, "Analysis production resources did not close cleanly.");
-  }
-  return serverResult;
+  return {
+    close(timeoutMs) {
+      task ??= createAnalysisDrainTask(() => cleanup(timeoutMs));
+      return task.wait(timeoutMs);
+    },
+  };
 }
 
 function remainingPrelistenRecoveryMs(deadlineMs, monotonicNow, previousValue) {
@@ -328,13 +347,10 @@ function createManagedProductionServer({
   startupRecoveryProof,
   roles,
 }) {
-  let closePromise = null;
+  const resources = createProductionResourceCloser({ server, sessionService, coordinator });
 
   async function close(closeOptions) {
-    if (closePromise) return closePromise;
-    const timeoutMs = compositionCloseTimeout(closeOptions);
-    closePromise = closeProductionResources({ server, sessionService, coordinator, timeoutMs });
-    return closePromise;
+    return resources.close(compositionCloseTimeout(closeOptions));
   }
 
   return Object.freeze({
@@ -434,12 +450,11 @@ export async function createTestOnlyIntegrationAnalysisPrelistenComposition(opti
     });
   } catch (error) {
     try {
-      await closeProductionResources({
+      await createProductionResourceCloser({
         server,
         sessionService: options.sessionService,
         coordinator: options.coordinator,
-        timeoutMs: DEFAULT_INTEGRATION_ANALYSIS_CLOSE_TIMEOUT_MS,
-      });
+      }).close(DEFAULT_INTEGRATION_ANALYSIS_CLOSE_TIMEOUT_MS);
     } catch {
       // Preserve the exact pre-listen recovery failure after exhausting teardown.
     }
@@ -795,12 +810,11 @@ export async function composeProductionIntegrationAnalysisServer(options = {}) {
     });
   } catch (error) {
     try {
-      await closeProductionResources({
+      await createProductionResourceCloser({
         server,
         sessionService,
         coordinator,
-        timeoutMs: DEFAULT_INTEGRATION_ANALYSIS_CLOSE_TIMEOUT_MS,
-      });
+      }).close(DEFAULT_INTEGRATION_ANALYSIS_CLOSE_TIMEOUT_MS);
     } catch {
       // Keep the original construction failure after completing every teardown
       // stage that is still available.

@@ -132,7 +132,8 @@ try {
     "test/continuation-edit-intent.test.js",
     "test/artifact-instruction-boundary.test.js",
     "test/named-transform-obligations.test.js",
-    "test/dependency-security-boundaries.test.js", "test/worker-commit-recovery.test.js"];
+    "test/dependency-security-boundaries.test.js", "test/worker-commit-recovery.test.js",
+    "test/integration-analysis-scheduling.test.js"];
   // Node can omit a missing explicit test path when other paths match. Prove
   // the required cohort is actually present before spawning its test runner.
   for (const name of consumerFiles) assert.ok((await fs.lstat(path.join(installed, name))).isFile(), `Required packaged test is absent: ${name}`);

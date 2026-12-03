@@ -30,10 +30,11 @@ for(const scenario of ["normal","slow"])test(`complete consumer cohort succeeds 
   assert.equal(summary.consumerTests,3983);assert.equal(summary.passedTests,3983);
   assert.equal(summary.cancelledTests,0);assert.equal(summary.skippedTests,0);
   const batches=result.receipt.batches;
-  assert.deepEqual(batches.map(b=>b.files.length),[76,76]);
+  assert.deepEqual(batches.map(b=>b.files.length),[77,76]);
   assert.deepEqual(summary.consumerBatches.map(b=>b.tests),[2012,1971]);
   const files=batches.flatMap(b=>b.files);
-  assert.equal(new Set(files).size,152);
+  assert.equal(new Set(files).size,153);
+  assert.ok(files.includes("test/integration-analysis-scheduling.test.js"));
   const sorted=files.toSorted();
   for (const [index,batch] of batches.entries())
     assert.deepEqual(batch.files,sorted.filter((_,i)=>i%2===index));

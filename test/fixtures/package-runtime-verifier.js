@@ -38,7 +38,7 @@ const boundary=mock.module("node:child_process",{namedExports:{spawnSync(command
   assert.ok(files.length > 0);
   const first = batches.length === 0;
   batches.push({ timeout: options.timeout, concurrency: 2, files });
-  // At five seconds per file, the real 152-file shape cannot finish as one
+  // At five seconds per file, the real 153-file shape cannot finish as one
   // job inside the ten-minute watchdog. The simulated clock never sleeps.
   if (scenario === "timeout" || (scenario === "late-timeout" && !first) ||
       (scenario === "slow" && files.length * 5100 > options.timeout)) {
